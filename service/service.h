@@ -53,6 +53,8 @@ struct service {
 	struct blobmsg_list data_blob;
 };
 
+typedef void (*service_stop_all_cb_t)(void);
+
 void service_validate_add(struct service *s, struct blob_attr *attr);
 void service_validate_dump(struct blob_buf *b, struct service *s);
 void service_validate_dump_all(struct blob_buf *b, char *p, char *s);
@@ -61,7 +63,9 @@ void service_stopped(struct service *s);
 void service_validate_del(struct service *s);
 void service_event(const char *type, const char *service, const char *instance);
 void service_data_trigger(struct blobmsg_list *list);
-void service_stop_all(void);
+void service_stop_all(service_stop_all_cb_t done);
+void service_stop_all_check(void);
+bool service_stop_all_pending(void);
 
 
 

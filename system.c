@@ -23,6 +23,7 @@
 #include <sys/statvfs.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <string.h>
 #include <unistd.h>
 #include <stdlib.h>
 
@@ -785,6 +786,70 @@ static const struct blobmsg_policy sysupgrade_policy[__SYSUPGRADE_MAX] = {
 	[SYSUPGRADE_OPTIONS] = { .name = "options", .type = BLOBMSG_TYPE_TABLE },
 };
 
+static struct ubus_request_data sysupgrade_req;
+static struct blob_attr *sysupgrade_options;
+static char *sysupgrade_command;
+static char *sysupgrade_backup;
+static char *sysupgrade_prefix;
+static char *sysupgrade_path;
+
+static void sysupgrade_args_free(void)
+{
+	free(sysupgrade_options);
+	free(sysupgrade_command);
+	free(sysupgrade_backup);
+	free(sysupgrade_prefix);
+	free(sysupgrade_path);
+
+	sysupgrade_options = NULL;
+	sysupgrade_command = NULL;
+	sysupgrade_backup = NULL;
+	sysupgrade_prefix = NULL;
+	sysupgrade_path = NULL;
+}
+
+static bool sysupgrade_args_set(struct blob_attr **tb)
+{
+	sysupgrade_prefix = strdup(blobmsg_get_string(tb[SYSUPGRADE_PREFIX]));
+	if (!sysupgrade_prefix)
+		return false;
+
+	sysupgrade_path = strdup(blobmsg_get_string(tb[SYSUPGRADE_PATH]));
+	if (!sysupgrade_path)
+		return false;
+
+	if (tb[SYSUPGRADE_BACKUP]) {
+		sysupgrade_backup = strdup(blobmsg_get_string(tb[SYSUPGRADE_BACKUP]));
+		if (!sysupgrade_backup)
+			return false;
+	}
+
+	if (tb[SYSUPGRADE_COMMAND]) {
+		sysupgrade_command = strdup(blobmsg_get_string(tb[SYSUPGRADE_COMMAND]));
+		if (!sysupgrade_command)
+			return false;
+	}
+
+	if (tb[SYSUPGRADE_OPTIONS]) {
+		sysupgrade_options = blob_memdup(tb[SYSUPGRADE_OPTIONS]);
+		if (!sysupgrade_options)
+			return false;
+	}
+
+	return true;
+}
+
+static void sysupgrade_stopped(void)
+{
+	sysupgrade_exec_upgraded(sysupgrade_prefix, sysupgrade_path,
+				 sysupgrade_backup, sysupgrade_command,
+				 sysupgrade_options);
+
+	sysupgrade_args_free();
+	ubus_complete_deferred_request(_ctx, &sysupgrade_req,
+				       UBUS_STATUS_UNKNOWN_ERROR);
+}
+
 static void sysupgrade_error(struct ubus_context *ctx,
 			     struct ubus_request_data *req,
 			     const char *message)
@@ -859,16 +924,21 @@ static int sysupgrade(struct ubus_context *ctx, struct ubus_object *obj,
 		return UBUS_STATUS_NOT_SUPPORTED;
 	}
 
-	service_stop_all();
+	if (service_stop_all_pending()) {
+		sysupgrade_error(ctx, req, "An upgrade is already in progress");
+		return UBUS_STATUS_UNKNOWN_ERROR;
+	}
 
-	sysupgrade_exec_upgraded(blobmsg_get_string(tb[SYSUPGRADE_PREFIX]),
-				 blobmsg_get_string(tb[SYSUPGRADE_PATH]),
-				 tb[SYSUPGRADE_BACKUP] ? blobmsg_get_string(tb[SYSUPGRADE_BACKUP]) : NULL,
-				 tb[SYSUPGRADE_COMMAND] ? blobmsg_get_string(tb[SYSUPGRADE_COMMAND]) : NULL,
-				 tb[SYSUPGRADE_OPTIONS]);
+	if (!sysupgrade_args_set(tb)) {
+		sysupgrade_args_free();
+		sysupgrade_error(ctx, req, "Failed to copy the upgrade parameters");
+		return UBUS_STATUS_UNKNOWN_ERROR;
+	}
 
-	/* sysupgrade_exec_upgraded() will never return unless something has gone wrong */
-	return UBUS_STATUS_UNKNOWN_ERROR;
+	ubus_defer_request(ctx, req, &sysupgrade_req);
+	service_stop_all(sysupgrade_stopped);
+
+	return UBUS_STATUS_OK;
 }
 
 static void
