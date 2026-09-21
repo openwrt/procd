@@ -31,6 +31,7 @@
 
 #include "../rcS.h"
 #include "../stdio-fds.h"
+#include "../utils/cgroup.h"
 
 AVL_TREE(services, avl_strcmp, false, NULL);
 AVL_TREE(containers, avl_strcmp, false, NULL);
@@ -38,6 +39,9 @@ static AVL_TREE(containers_seen, avl_strcmp, false, NULL);
 static struct blob_buf b;
 static struct ubus_context *ctx;
 static struct ubus_object main_object;
+static struct uloop_timeout stop_all_timeout;
+static service_stop_all_cb_t stop_all_cb;
+static bool stop_all_started;
 
 static struct avl_node *
 container_seen_find(const char *name)
@@ -796,31 +800,86 @@ service_handle_state(struct ubus_context *ctx, struct ubus_object *obj,
 }
 
 static void
-service_avl_stop_all(struct avl_tree *sctree, unsigned int *term_timeout)
+service_avl_stop_all(struct avl_tree *sctree, int *term_timeout)
 {
+	struct service_instance *in, *ptr;
 	struct service *s;
+	int timeout;
 
 	avl_for_each_element(sctree, s, avl) {
-		struct service_instance *in, *ptr;
-
 		vlist_for_each_element_safe(&s->instances, in, node, ptr) {
-			if (in->term_timeout > *term_timeout)
-				*term_timeout = in->term_timeout;
+			timeout = instance_term_timeout(in);
+			if (timeout > *term_timeout)
+				*term_timeout = timeout;
+
 			instance_stop(in, true);
 		}
 	}
 }
 
-void
-service_stop_all(void)
+static bool
+service_avl_pending(struct avl_tree *sctree)
 {
-	unsigned int term_timeout = 0;
+	struct service_instance *in;
+	struct service *s;
+
+	avl_for_each_element(sctree, s, avl)
+		vlist_for_each_element(&s->instances, in, node)
+			if (instance_pending(in))
+				return true;
+
+	return false;
+}
+
+bool
+service_stop_all_pending(void)
+{
+	return stop_all_started;
+}
+
+void
+service_stop_all_check(void)
+{
+	if (!stop_all_started)
+		return;
+
+	if (service_avl_pending(&containers) || service_avl_pending(&services))
+		return;
+
+	uloop_timeout_set(&stop_all_timeout, 0);
+}
+
+static void
+service_stop_all_done(struct uloop_timeout *t)
+{
+	service_stop_all_cb_t done = stop_all_cb;
+
+	stop_all_started = false;
+	stop_all_cb = NULL;
+
+	if (done)
+		done();
+}
+
+void
+service_stop_all(service_stop_all_cb_t done)
+{
+	int term_timeout = 0;
+
+	if (stop_all_started)
+		return;
 
 	service_avl_stop_all(&containers, &term_timeout);
 	service_avl_stop_all(&services, &term_timeout);
 	procd_inittab_kill();
 
-	sleep(term_timeout);
+	stop_all_cb = done;
+	stop_all_started = true;
+	stop_all_timeout.cb = service_stop_all_done;
+	uloop_timeout_set(&stop_all_timeout,
+			  term_timeout * 1000 + CGROUP_DRAIN_TIMEOUT_MSEC);
+
+	service_stop_all_check();
 }
 
 static int
