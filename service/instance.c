@@ -51,6 +51,7 @@
 
 enum {
 	INSTANCE_ATTR_COMMAND,
+	INSTANCE_ATTR_WORKDIR,
 	INSTANCE_ATTR_ENV,
 	INSTANCE_ATTR_DATA,
 	INSTANCE_ATTR_NETDEV,
@@ -88,6 +89,7 @@ enum {
 
 static const struct blobmsg_policy instance_attr[__INSTANCE_ATTR_MAX] = {
 	[INSTANCE_ATTR_COMMAND] = { "command", BLOBMSG_TYPE_ARRAY },
+	[INSTANCE_ATTR_WORKDIR] = { "workdir", BLOBMSG_TYPE_STRING },
 	[INSTANCE_ATTR_ENV] = { "env", BLOBMSG_TYPE_TABLE },
 	[INSTANCE_ATTR_DATA] = { "data", BLOBMSG_TYPE_TABLE },
 	[INSTANCE_ATTR_NETDEV] = { "netdev", BLOBMSG_TYPE_ARRAY },
@@ -396,6 +398,11 @@ jail_run(struct service_instance *in, char **argv)
 	if (in->group) {
 		argv[argc++] = "-G";
 		argv[argc++] = in->group;
+	}
+
+	if (in->workdir) {
+		argv[argc++] = "-B";
+		argv[argc++] = in->workdir;
 	}
 
 	if (in->capabilities) {
@@ -715,6 +722,12 @@ instance_run(struct service_instance *in, int _stdout, int _stderr, int _status)
 	}
 	if (!in->has_jail && in->uid && setuid(in->uid)) {
 		ERROR("failed to set user id %d: %m\n", in->uid);
+		exit(127);
+	}
+
+	if (!in->has_jail && in->workdir && chdir(in->workdir)) {
+		ERROR("failed to change directory to %s for %s::%s: %m\n",
+		      in->workdir, in->srv->name, in->name);
 		exit(127);
 	}
 
@@ -1061,6 +1074,12 @@ instance_start(struct service_instance *in)
 	in->respawn_run = in->respawning;
 	in->respawning = false;
 	instance_free_stdio(in);
+	in->restart = false;
+	in->halt = false;
+
+	if (!in->valid)
+		return;
+
 	if (in->_stdout.fd.fd > -2 && in->stdio_fd[1] < 0) {
 		if (pipe(opipe)) {
 			ULOG_WARN("pipe() failed: %m\n");
@@ -1074,12 +1093,6 @@ instance_start(struct service_instance *in)
 			epipe[0] = epipe[1] = -1;
 		}
 	}
-
-	in->restart = false;
-	in->halt = false;
-
-	if (!in->valid)
-		return;
 
 	instance_jail_status_close(in);
 	if (in->has_jail &&
@@ -1097,6 +1110,10 @@ instance_start(struct service_instance *in)
 		procd_signal_restore(&oldset);
 		closefd(spair[0]);
 		closefd(spair[1]);
+		closefd(opipe[0]);
+		closefd(opipe[1]);
+		closefd(epipe[0]);
+		closefd(epipe[1]);
 		return;
 	}
 
@@ -1551,12 +1568,12 @@ instance_stop(struct service_instance *in, bool halt)
 }
 
 static void
-instance_restart(struct service_instance *in)
+instance_restart(struct service_instance *in, bool reload)
 {
 	if (!in->proc.pending)
 		return;
 
-	if (in->reload_signal) {
+	if (reload && in->reload_signal) {
 		instance_signal(in, in->reload_signal);
 		return;
 	}
@@ -1576,7 +1593,7 @@ instance_watchdog(struct uloop_timeout *t)
 	P_DEBUG(3, "instance %s::%s watchdog timer expired\n", in->srv->name, in->name);
 
 	if (in->respawn)
-		instance_restart(in);
+		instance_restart(in, true);
 	else
 		instance_stop(in, true);
 }
@@ -1589,10 +1606,13 @@ static bool string_changed(const char *a, const char *b)
 static bool
 instance_config_changed(struct service_instance *in, struct service_instance *in_new)
 {
-	if (!in->valid)
+	if (!in->valid || !in_new->valid)
 		return true;
 
 	if (!blob_attr_equal(in->command, in_new->command))
+		return true;
+
+	if (string_changed(in->workdir, in_new->workdir))
 		return true;
 
 	if (string_changed(in->bundle, in_new->bundle))
@@ -1995,6 +2015,9 @@ instance_jail_parse(struct service_instance *in, struct blob_attr *attr)
 	if (in->group)
 		jail->argc += 2;
 
+	if (in->workdir)
+		jail->argc += 2;
+
 	if (in->extroot)
 		jail->argc += 2;
 
@@ -2095,6 +2118,8 @@ instance_config_parse(struct service_instance *in)
 			if (i >= 3)
 				break;
 
+			if (blobmsg_type(cur2) != BLOBMSG_TYPE_STRING)
+				continue;
 			vals[i] = atoi(blobmsg_get_string(cur2));
 			i++;
 		}
@@ -2146,6 +2171,12 @@ instance_config_parse(struct service_instance *in)
 			in->group = strdup(group);
 			in->gr_gid = p->gr_gid;
 		}
+	}
+
+	if (tb[INSTANCE_ATTR_WORKDIR]) {
+		in->workdir = strdup(blobmsg_get_string(tb[INSTANCE_ATTR_WORKDIR]));
+		if (!in->workdir)
+			return false;
 	}
 
 	if (tb[INSTANCE_ATTR_TRACE])
@@ -2232,6 +2263,8 @@ instance_config_parse(struct service_instance *in)
 			if (i >= 2)
 				break;
 
+			if (blobmsg_type(cur2) != BLOBMSG_TYPE_STRING)
+				continue;
 			vals[i] = atoi(blobmsg_get_string(cur2));
 			i++;
 		}
@@ -2246,7 +2279,7 @@ instance_config_parse(struct service_instance *in)
 
 		if (vals[1] > 0) {
 			in->watchdog.freq = vals[1];
-			P_DEBUG(3, "setting watchdog timeout (%d)\n", vals[0]);
+			P_DEBUG(3, "setting watchdog timeout (%d)\n", vals[1]);
 		} else {
 			in->watchdog.freq = 30;
 			P_DEBUG(3, "invalid watchdog timeout (%d) given, using default (30)\n", vals[1]);
@@ -2340,6 +2373,7 @@ instance_config_move(struct service_instance *in, struct service_instance *in_sr
 	}
 	in->name = in_src->name;
 	in->nice = in_src->nice;
+	in->valid = in_src->valid;
 	in->trace = in_src->trace;
 	in->node.avl.key = in_src->node.avl.key;
 	in->syslog_facility = in_src->syslog_facility;
@@ -2369,6 +2403,7 @@ instance_config_move(struct service_instance *in, struct service_instance *in_sr
 	instance_config_move_strdup(&in->tmpoverlaysize, in_src->tmpoverlaysize);
 	instance_config_move_strdup(&in->user, in_src->user);
 	instance_config_move_strdup(&in->group, in_src->group);
+	instance_config_move_strdup(&in->workdir, in_src->workdir);
 	instance_config_move_strdup(&in->jail.name, in_src->jail.name);
 	instance_config_move_strdup(&in->jail.hostname, in_src->jail.hostname);
 	instance_config_move_strdup(&in->jail.pidfile, in_src->jail.pidfile);
@@ -2402,7 +2437,7 @@ instance_update(struct service_instance *in, struct service_instance *in_new)
 		instance_start(in);
 	} else {
 		if (changed)
-			instance_restart(in);
+			instance_restart(in, in_new->valid);
 		else if (!blobmsg_list_equal(&in->data, &in_new->data)) {
 			service_data_trigger(&in->data);
 			service_data_trigger(&in_new->data);
@@ -2490,6 +2525,7 @@ instance_free(struct service_instance *in)
 	free(in->data_blob);
 	free(in->user);
 	free(in->group);
+	free(in->workdir);
 	free(in->extroot);
 	free(in->overlaydir);
 	free(in->tmpoverlaysize);
@@ -2589,6 +2625,8 @@ void instance_dump(struct blob_buf *b, struct service_instance *in, int verbose)
 	}
 	if (in->command)
 		blobmsg_add_blob(b, in->command);
+	if (in->workdir)
+		blobmsg_add_string(b, "workdir", in->workdir);
 	if (in->bundle)
 		blobmsg_add_string(b, "bundle", in->bundle);
 	blobmsg_add_u32(b, "term_timeout", in->term_timeout);

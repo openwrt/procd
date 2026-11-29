@@ -105,8 +105,11 @@
 #define PR_MDWE_NO_INHERIT (1UL << 1)
 #endif
 
-#define OPT_ARGS	"a:A:b:cC:d:De:EfFg:G:h:iI:j:J:k:K:lm:M:n:NoO:pP:q:r:R:sS:uU:V:w:W:" \
+#define OPT_ARGS	"a:A:b:B:cC:d:De:EfFg:G:h:iI:j:J:k:K:lm:M:n:NoO:pP:q:r:R:sS:uU:V:w:W:" \
 		"x:X:t:T:yY:Z"
+
+#define HOST_RESOLV_CONF_DIR	"/tmp/resolv.conf.d"
+#define JAIL_RESOLV_CONF_DIR	"/dev/resolv.conf.d"
 
 #define JAIL_MAX_CREDENTIALS	16
 static const char *cred_targets[JAIL_MAX_CREDENTIALS];
@@ -237,6 +240,7 @@ static struct {
 	struct landlock_config landlock;
 	bool private_ubus;
 	bool private_netifd;
+	char *resolvconf_link;
 	bool jail_network_started;
 } opts;
 
@@ -247,6 +251,7 @@ static char **volume_sources;
 static int num_volume_sources;
 
 #define EXEC_ACK_EXEC	'X'
+#define EXEC_ACK_EXEC_UNLOCKED	'U'
 #define EXEC_ACK_HOOK	'H'
 #define CREATE_ACK_DONE	'C'
 #define CREATE_ACK_HOOK	'H'
@@ -654,6 +659,7 @@ static void free_opts(bool parent) {
 	free(opts.netdevices);
 	free(opts.extroot);
 	free(opts.overlaydir);
+	free(opts.resolvconf_link);
 	free_hooklist(opts.hooks.prestart);
 	free_hooklist(opts.hooks.createRuntime);
 	free_hooklist(opts.hooks.createContainer);
@@ -968,11 +974,11 @@ static int prepare_jail_dev(void)
 	snprintf(path, sizeof(path), "%s/mqueue", jail_dev);
 	mkdir(path, 0755);
 
-	if ((opts.namespace & CLONE_NEWNET) && opts.private_netifd) {
+	if (opts.resolvconf_link) {
 		snprintf(path, sizeof(path), "%s/resolv.conf.d", jail_dev);
 		mkdir(path, 0755);
 		snprintf(path, sizeof(path), "%s/resolv.conf", jail_dev);
-		if (symlink("/dev/resolv.conf.d/resolv.conf.auto", path))
+		if (symlink(opts.resolvconf_link, path))
 			WARNING("symlink() failed to create /dev/resolv.conf: %m\n");
 	}
 
@@ -1953,6 +1959,7 @@ static void usage(void)
 	fprintf(stderr, "  -t <secs>\tseconds from SIGTERM to SIGKILL (default 5)\n");
 	fprintf(stderr, "  -q <secs>\tSIGTERM to SIGKILL window on container stop (default %d)\n",
 		UXC_STOP_TIMEOUT);
+	fprintf(stderr, "  -B <dir>\tworking directory for the jailed process\n");
 	fprintf(stderr, "namespace jail options:\n");
 	fprintf(stderr, "  -h <hostname>\tchange the hostname of the jail\n");
 	fprintf(stderr, "  -N\t\tjail has network namespace\n");
@@ -1968,7 +1975,7 @@ static void usage(void)
 	fprintf(stderr, "  -D\t\tjail has a udebug socket\n");
 	fprintf(stderr, "  -U <name>\tuser to run jailed process\n");
 	fprintf(stderr, "  -G <name>\tgroup to run jailed process\n");
-	fprintf(stderr, "  -o\t\tremont jail root (/) read only\n");
+	fprintf(stderr, "  -o\t\tremount jail root (/) read only\n");
 	fprintf(stderr, "  -R <dir>\texternal jail rootfs (system container)\n");
 	fprintf(stderr, "  -O <dir>\tdirectory for r/w overlayfs\n");
 	fprintf(stderr, "  -T <size>\tuse tmpfs r/w overlayfs with <size>\n");
@@ -3130,8 +3137,10 @@ static int parseOCIprocess(struct blob_attr *msg)
 	if (tb[OCI_PROCESS_NONEWPRIVILEGES])
 		opts.no_new_privs = blobmsg_get_bool(tb[OCI_PROCESS_NONEWPRIVILEGES]);
 
-	if (tb[OCI_PROCESS_CWD])
+	if (tb[OCI_PROCESS_CWD]) {
+		free(opts.cwd);
 		opts.cwd = strdup(blobmsg_get_string(tb[OCI_PROCESS_CWD]));
+	}
 
 	if (tb[OCI_PROCESS_ENV]) {
 		res = parseOCIenvarray(tb[OCI_PROCESS_ENV], &opts.envp);
@@ -6278,12 +6287,45 @@ static bool jail_ptrace_seccomp(void)
 	return opts.ociseccomp && !jail_inproc_seccomp();
 }
 
+/* prctl() only: an in-process seccomp filter may already be in place */
+static bool jail_sys_admin_kept(uid_t exec_uid)
+{
+	int secbits;
+
+	if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, CAP_SYS_ADMIN, 0, 0) == 1)
+		return true;
+
+	if (exec_uid)
+		return false;
+
+	secbits = prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
+	if (secbits > 0 && (secbits & SECBIT_NOROOT))
+		return false;
+
+	return prctl(PR_CAPBSET_READ, CAP_SYS_ADMIN, 0, 0, 0) != 0;
+}
+
+static bool jail_mounts_unlocked(uid_t exec_uid)
+{
+	if (!(opts.namespace & CLONE_NEWNS))
+		return false;
+
+	if (opts.ociseccomp && opts.seccomp_mode == SECCOMP_MODE_ENFORCE &&
+	    seccomp_profile_denies(opts.ociseccomp, seccomp_mount_family))
+		return false;
+
+	return jail_sys_admin_kept(exec_uid);
+}
+
 static void post_start_hook(void)
 {
 	struct sock_fprog *seccomp_prog = opts.ociseccomp_linker ?: opts.ociseccomp;
 	int pw_uid, pw_gid, gr_gid;
+	bool mounts_unlocked;
 	int exec_errno;
+	uid_t exec_uid;
 
+	exec_uid = geteuid();
 	hook_chain_check("startContainer", exec_ack[1], EXEC_ACK_HOOK);
 
 	if (opts.scheduler.set && applyOCIprocessscheduler())
@@ -6316,7 +6358,10 @@ static void post_start_hook(void)
 	/* use either cmdline-supplied user/group or uid/gid from OCI spec */
 	if (opts.ocibundle || opts.uidmap || !(opts.namespace & CLONE_NEWUSER)) {
 		get_jail_user(&pw_uid, &pw_gid, &gr_gid);
-		set_jail_user(opts.pw_uid?:pw_uid, opts.pw_gid?:pw_gid, opts.gr_gid?:gr_gid);
+		pw_uid = opts.pw_uid ?: pw_uid;
+		set_jail_user(pw_uid, opts.pw_gid?:pw_gid, opts.gr_gid?:gr_gid);
+		if (pw_uid != -1)
+			exec_uid = pw_uid;
 	} else if (opts.user || opts.group || opts.pw_uid != -1 || opts.pw_gid != -1 || opts.gr_gid != -1) {
 		WARNING("user/group identity switch (-U/-G) is not re-applied under "
 			"CLONE_NEWUSER without an OCI bundle or explicit uidmap; the "
@@ -6369,7 +6414,7 @@ static void post_start_hook(void)
 	/* restore securebits back to normal (and lock them if not in userns) */
 	if (opts.capset.apply) {
 		if (prctl(PR_SET_SECUREBITS, jail_in_userns() ? 0 :
-		    SECBIT_KEEP_CAPS_LOCKED|SECBIT_NO_SETUID_FIXUP_LOCKED|SECBIT_NOROOT_LOCKED)) {
+		    SECBIT_NO_SETUID_FIXUP_LOCKED|SECBIT_NOROOT_LOCKED)) {
 			ERROR("prctl(PR_SET_SECUREBITS) failed: %m\n");
 			free_and_exit(EXIT_FAILURE);
 		}
@@ -6383,6 +6428,8 @@ static void post_start_hook(void)
 		ERROR("prctl(PR_SET_NO_NEW_PRIVS) failed: %m\n");
 		free_and_exit(EXIT_FAILURE);
 	}
+
+	mounts_unlocked = jail_mounts_unlocked(exec_uid);
 
 	/* the supervisor can SIGKILL ujail on its own death (netifd on exit,
 	 * procd's instance_timeout() escalation); die with it, otherwise the
@@ -6432,7 +6479,8 @@ static void post_start_hook(void)
 		exit(EXIT_FAILURE);
 	}
 	DEBUG("exec-ing %s\n", *opts.jail_argv);
-	if (xwrite_byte(exec_ack[1], EXEC_ACK_EXEC) < 1) {
+	if (xwrite_byte(exec_ack[1], mounts_unlocked ? EXEC_ACK_EXEC_UNLOCKED :
+						   EXEC_ACK_EXEC) < 1) {
 		ERROR("cannot announce the exec to the parent: %m\n");
 		exit(EXIT_FAILURE);
 	}
@@ -6672,14 +6720,15 @@ static int build_jail_fs(void)
 	if (opts.console)
 		create_dev_console(jail_root);
 
-	if ((opts.namespace & CLONE_NEWNET) && opts.private_netifd) {
+	if (opts.resolvconf_link) {
 		char jailetc[PATH_MAX], devresolv[PATH_MAX], etcresolv[PATH_MAX];
 		struct stat rcst;
 		int treefd;
 
 		snprintf(devresolv, PATH_MAX, "%s/dev/resolv.conf", jail_root);
 		snprintf(etcresolv, PATH_MAX, "%s/etc/resolv.conf", jail_root);
-		if (stat(etcresolv, &rcst) && (overlaydir || !opts.ronly)) {
+		if (stat(etcresolv, &rcst) &&
+		    (!opts.extroot || overlaydir || !opts.ronly)) {
 			snprintf(jailetc, PATH_MAX, "%s/etc", jail_root);
 			mkdir_p(jailetc, 0755);
 			close(creat(etcresolv, 0644));
@@ -6843,6 +6892,16 @@ static int exec_jail(void *arg)
 	return -1;
 }
 
+static void exec_ack_warn(char ack)
+{
+	if (ack != EXEC_ACK_EXEC_UNLOCKED)
+		return;
+
+	WARNING("%s keeps CAP_SYS_ADMIN and no seccomp filter denies the mount "
+		"syscalls: it can remount, unmount or replace every read-only "
+		"mount of the jail\n", opts.name ?: *opts.jail_argv);
+}
+
 static void jail_seccomp_run(void)
 {
 	struct seccomp_trace_opts t = {
@@ -6853,6 +6912,11 @@ static void jail_seccomp_run(void)
 		.dedup = 0,
 	};
 	int fd = -1;
+	char ack;
+
+	/* the trace loop below never returns to uloop and exec_ack_cb() */
+	if (exec_ack[0] >= 0 && read(exec_ack[0], &ack, 1) == 1)
+		exec_ack_warn(ack);
 
 	if (opts.seccomp_log) {
 		fd = open(opts.seccomp_log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -7404,13 +7468,15 @@ static void exec_ack_cb(struct uloop_fd *fd, unsigned int events)
 		return;
 	}
 
-	if (exec_ack_buf[0] != EXEC_ACK_EXEC) {
+	if (exec_ack_buf[0] != EXEC_ACK_EXEC &&
+	    exec_ack_buf[0] != EXEC_ACK_EXEC_UNLOCKED) {
 		ERROR("container.start: unexpected exec acknowledgement\n");
 		poststart_dispatch(false);
 		return;
 	}
 
 	if (exec_ack_len == 1) {
+		exec_ack_warn(exec_ack_buf[0]);
 		jail_exec_acked = true;
 		emit_instance_event("instance.running");
 		poststart_dispatch(true);
@@ -7429,6 +7495,45 @@ static void exec_ack_cb(struct uloop_fd *fd, unsigned int events)
 static struct uloop_fd exec_ack_uloop = {
 	.cb = exec_ack_cb,
 };
+
+static char *resolv_conf_link_target(void)
+{
+	char *target, *link = NULL;
+
+	if (!access(HOST_RESOLV_CONF_DIR "/resolv.conf", F_OK))
+		return strdup(".." JAIL_RESOLV_CONF_DIR "/resolv.conf");
+
+	target = realpath("/etc/resolv.conf", NULL);
+	if (target && !strncmp(target, HOST_RESOLV_CONF_DIR "/",
+			       strlen(HOST_RESOLV_CONF_DIR "/")) &&
+	    asprintf(&link, ".." JAIL_RESOLV_CONF_DIR "%s",
+		     target + strlen(HOST_RESOLV_CONF_DIR)) < 0)
+		link = NULL;
+
+	free(target);
+	return link;
+}
+
+static void resolv_conf_share(void)
+{
+	int ret;
+
+	if (mount_is_defined("/etc/resolv.conf"))
+		return;
+
+	opts.resolvconf_link = resolv_conf_link_target();
+	if (opts.resolvconf_link) {
+		ret = add_mount(HOST_RESOLV_CONF_DIR, JAIL_RESOLV_CONF_DIR,
+				NULL, MS_BIND | MS_RDONLY | MS_NOEXEC |
+				MS_NOSUID | MS_NODEV | MS_NOATIME, 0, NULL, 0);
+		if (!ret || ret == EEXIST)
+			return;
+	}
+
+	free(opts.resolvconf_link);
+	opts.resolvconf_link = NULL;
+	add_mount_bind("/etc/resolv.conf", 1, 0);
+}
 
 static void post_main(struct uloop_timeout *t)
 {
@@ -7477,22 +7582,29 @@ static void post_main(struct uloop_timeout *t)
 #endif
 			if (opts.setns.ns == -1) {
 				if (!(opts.namespace & CLONE_NEWNET)) {
-					add_mount_bind("/etc/resolv.conf", 1, 0);
+					resolv_conf_share();
 				} else if (opts.private_netifd) {
 					char hostdir[PATH_MAX], hostresolv[PATH_MAX];
 					int hostresolvfd;
 
-					snprintf(hostdir, PATH_MAX, "/tmp/resolv.conf-%s.d", opts.name);
+					if (snprintf(hostdir, PATH_MAX, "/tmp/resolv.conf-%s.d", opts.name) >= PATH_MAX ||
+					    snprintf(hostresolv, PATH_MAX, "%s/resolv.conf.auto", hostdir) >= PATH_MAX) {
+						ERROR("resolv.conf path for %s is too long\n", opts.name);
+						free_and_exit(-1);
+					}
 					if (mkdir_p(hostdir, 0755)) {
 						ERROR("mkdir(%s) failed: %m\n", hostdir);
 						free_and_exit(-1);
 					}
-					snprintf(hostresolv, PATH_MAX, "%s/resolv.conf.auto", hostdir);
 					hostresolvfd = open(hostresolv, O_WRONLY | O_CREAT, 0644);
 					if (hostresolvfd >= 0)
 						close(hostresolvfd);
-					add_mount(hostdir, "/dev/resolv.conf.d", NULL,
+					add_mount(hostdir, JAIL_RESOLV_CONF_DIR, NULL,
 						MS_BIND | MS_NOEXEC | MS_NOATIME | MS_NOSUID | MS_NODEV | MS_RDONLY, 0, NULL, 0);
+					opts.resolvconf_link =
+						strdup(JAIL_RESOLV_CONF_DIR "/resolv.conf.auto");
+					if (!opts.resolvconf_link)
+						free_and_exit(-1);
 				}
 			}
 			/* default mounts */
@@ -7882,7 +7994,12 @@ int main(int argc, char **argv)
 {
 	uid_t uid = getuid();
 	const char log[] = "/dev/log";
-	const char ubus[] = "/var/run/ubus/ubus.sock";
+	/*
+	 * The directory, not the socket: a restarted ubusd puts a new socket in
+	 * it, and a bind of the old socket would keep the jail on the dead one.
+	 * Read-only, so a jailed service cannot replace the socket for everyone.
+	 */
+	const char ubus[] = "/var/run/ubus";
 	const char udebug[] = "/var/run/udebug.sock";
 	int ret = EXIT_FAILURE;
 	int credidx;
@@ -8045,7 +8162,7 @@ int main(int argc, char **argv)
 			break;
 		case 'u':
 			opts.namespace |= CLONE_NEWNS;
-			add_mount_bind(ubus, 0, -1);
+			add_mount_bind(ubus, 1, -1);
 			break;
 		case 'D':
 			opts.namespace |= CLONE_NEWNS;
@@ -8060,6 +8177,12 @@ int main(int argc, char **argv)
 			break;
 		case 'G':
 			opts.group = optarg;
+			break;
+		case 'B':
+			free(opts.cwd);
+			opts.cwd = strdup(optarg);
+			if (!opts.cwd)
+				free_and_exit(EXIT_FAILURE);
 			break;
 		case 'O':
 			opts.overlaydir = realpath(optarg, NULL);
