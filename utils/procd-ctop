@@ -9,6 +9,9 @@
 // window (all-time on kernels whose memory.peak can't be reset). -p adds PSI
 // columns, "-" where there is no *.pressure file.
 //
+// [services] is what the base is charged for beyond its rows: CPU, memory and
+// IO reparented from removed cgroups. PEAK and PSI are not residuals: "-".
+//
 
 import { readfile, lsdir, access, open } from 'fs';
 
@@ -399,6 +402,7 @@ let t0 = {};
 let pc0 = {}, pm0 = {}, pio0 = {};   // pressure total= at t0
 let peakFd = {};                     // memory.peak fds reset at t0
 let sys_t0 = null;
+let svc_t0 = null;                   // services base usage_usec at t0
 let sys_pc0 = null, sys_pm0 = null, sys_pio0 = null;
 if (!instant && window > 0) {
 	for (let d in cgroups) {
@@ -409,6 +413,7 @@ if (!instant && window > 0) {
 		peakFd[d] = peak_window_open(d, "memory.peak");
 	}
 	sys_t0 = read_system_usec(cgroot);
+	svc_t0 = read_usec(base);
 	sys_pc0 = read_pressure(cgroot, "cpu.pressure", "total=");
 	sys_pm0 = read_pressure(cgroot, "memory.pressure", "total=");
 	sys_pio0 = read_pressure(cgroot, "io.pressure", "total=");
@@ -425,6 +430,10 @@ if (normalize && memTotalB == null)
 	die("--normalize: cannot read MemTotal from /proc/meminfo");
 
 let rows = [];
+
+// Sums over the rows under the base, for the [services] residual.
+let under = { cpu: 0, cputime: 0, mem: null, rd: null, wr: null };
+let add = (k, v) => { if (v != null) under[k] = (under[k] ?? 0) + v; };
 
 for (let d in cgroups) {
 	let totalUs = read_usec(d) ?? 0;
@@ -450,9 +459,33 @@ for (let d in cgroups) {
 		cpu = (delta * 100.0) / windowUs;
 	}
 
+	if (substr(d, 0, length(base) + 1) == `${base}/`) {
+		under.cputime += totalUs;
+		if (cpu >= 0) under.cpu += cpu;
+		add("mem", cur);
+		add("rd", (io == null) ? null : io.r); add("wr", (io == null) ? null : io.w);
+	}
+
 	push(rows, { name: label_of(d), cpu: cpu, cputime: totalUs, mem: cur, peak: peak,
 	             rd: (io == null) ? null : io.r, wr: (io == null) ? null : io.w,
 	             cpuP: cpuP, memP: memP, ioP: ioP });
+}
+
+// The base's own hierarchical counters minus the rows under it, clamped at 0.
+let svcUs = read_usec(base);
+if (svcUs != null) {
+	let left = (a, b) => (a == null) ? null : ((a - (b ?? 0) < 0) ? 0 : a - (b ?? 0));
+	let svcCpu = -1;
+	if (!(instant || window == 0)) {
+		let delta = svcUs - (svc_t0 ?? svcUs);
+		svcCpu = left((delta * 100.0) / windowUs, under.cpu);
+	}
+	let svcIo = read_io(base);
+	push(rows, { name: "[services]", cpu: svcCpu, cputime: left(svcUs, under.cputime),
+	             mem: left(read_mem(base, "memory.current"), under.mem), peak: null,
+	             rd: left((svcIo == null) ? null : svcIo.r, under.rd),
+	             wr: left((svcIo == null) ? null : svcIo.w, under.wr),
+	             cpuP: null, memP: null, ioP: null });
 }
 
 // The root has cpu.stat but no memory.current, so its MEM/PEAK/IO are "-".
