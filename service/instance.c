@@ -883,7 +883,6 @@ static void
 instance_rmdir_cgroup(const char *service, const char *instance)
 {
 	char cgnamebuf[256];
-	char *sep;
 	int ret;
 
 	ret = snprintf(cgnamebuf, sizeof(cgnamebuf), "%s/%s/%s", CGROUP_BASEDIR,
@@ -891,14 +890,10 @@ instance_rmdir_cgroup(const char *service, const char *instance)
 	if (ret >= (int)sizeof(cgnamebuf))
 		return;
 
+	/* the service cgroup stays: it keeps its instances' counters */
 	if (rmdir(cgnamebuf) && errno == EBUSY)
 		ULOG_WARN("failed to remove busy cgroup of %s::%s\n", service,
 			  instance);
-
-	sep = strrchr(cgnamebuf, '/');
-	if (sep)
-		*sep = '\0';
-	(void)rmdir(cgnamebuf);
 }
 
 static void
