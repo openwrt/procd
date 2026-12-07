@@ -484,6 +484,14 @@ static int system_reboot(struct ubus_context *ctx, struct ubus_object *obj,
 	return 0;
 }
 
+static int system_poweroff(struct ubus_context *ctx, struct ubus_object *obj,
+			   struct ubus_request_data *req, const char *method,
+			   struct blob_attr *msg)
+{
+	procd_shutdown(RB_POWER_OFF);
+	return 0;
+}
+
 enum {
 	WDT_FREQUENCY,
 	WDT_TIMEOUT,
@@ -882,6 +890,7 @@ static const struct ubus_method system_methods[] = {
 	UBUS_METHOD_NOARG("board", system_board),
 	UBUS_METHOD_NOARG("info",  system_info),
 	UBUS_METHOD_NOARG("reboot", system_reboot),
+	UBUS_METHOD_NOARG("poweroff", system_poweroff),
 	UBUS_METHOD("watchdog", watchdog_set, watchdog_policy),
 	UBUS_METHOD("signal", proc_signal, signal_policy),
 	UBUS_METHOD("validate_firmware_image", validate_firmware_image, validate_firmware_image_policy),
