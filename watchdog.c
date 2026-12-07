@@ -89,16 +89,31 @@ static void watchdog_close(bool with_release)
 
 static int watchdog_set_drv_timeout(void)
 {
+	int requested = wdt_drv_timeout;
+
 	if (wdt_fd < 0)
 		return -1;
 
 	if (!ioctl(wdt_fd, WDIOC_SETTIMEOUT, &wdt_drv_timeout))
 		return 0;
 
-	ERROR("WDT failed to set timeout %ds: %m\n", wdt_drv_timeout);
-	ioctl(wdt_fd, WDIOC_GETTIMEOUT, &wdt_drv_timeout);
+	ERROR("WDT failed to set timeout %ds: %m\n", requested);
 
-	return -1;
+	/*
+	 * A driver rejects timeouts above its hardware limit with EINVAL and
+	 * keeps running with the value it already had. Giving up here leaves
+	 * the watchdog at whatever the bootloader or the driver defaulted to,
+	 * which is worse than arming it with the limit the driver reports.
+	 */
+	if (ioctl(wdt_fd, WDIOC_GETTIMEOUT, &wdt_drv_timeout))
+		return -1;
+
+	if (ioctl(wdt_fd, WDIOC_SETTIMEOUT, &wdt_drv_timeout))
+		return -1;
+
+	LOG("WDT: using driver timeout %ds\n", wdt_drv_timeout);
+
+	return 0;
 }
 
 static void watchdog_print_status(void)
