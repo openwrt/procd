@@ -35,6 +35,9 @@
 #include "watchdog.h"
 #include "service/service.h"
 
+#define POWER_STATE_PATH	"/sys/power/state"
+#define POWER_MEM_SLEEP_PATH	"/sys/power/mem_sleep"
+
 static struct blob_buf b;
 static int notify;
 static struct ubus_context *_ctx;
@@ -133,6 +136,82 @@ static void system_board_riscv(char *isa)
 	blobmsg_add_string(&b, "system", buf);
 }
 #endif
+
+static bool power_line_read(const char *path, char *line, size_t len)
+{
+	bool ret;
+	FILE *f;
+
+	f = fopen(path, "r");
+	if (!f)
+		return false;
+
+	ret = fgets(line, len, f) != NULL;
+	fclose(f);
+
+	return ret;
+}
+
+static char *power_word_next(char *line, char **save, bool *selected)
+{
+	char *word;
+	size_t len;
+
+	word = strtok_r(line, " \n", save);
+	if (!word)
+		return NULL;
+
+	len = strlen(word);
+	*selected = len > 2 && word[0] == '[' && word[len - 1] == ']';
+	if (*selected) {
+		word[len - 1] = '\0';
+		word++;
+	}
+
+	return word;
+}
+
+static bool power_mem_supported(void)
+{
+	char line[256];
+	bool selected;
+	char *save;
+	char *word;
+
+	if (!power_line_read(POWER_STATE_PATH, line, sizeof(line)))
+		return false;
+
+	for (word = power_word_next(line, &save, &selected); word;
+	     word = power_word_next(NULL, &save, &selected))
+		if (!strcmp(word, "mem"))
+			return true;
+
+	return false;
+}
+
+static bool power_mem_sleep_read(char *line, size_t len)
+{
+	return power_mem_supported() &&
+	       power_line_read(POWER_MEM_SLEEP_PATH, line, len);
+}
+
+static void system_board_suspend(void)
+{
+	char line[256];
+	bool selected;
+	char *save;
+	char *word;
+	void *c;
+
+	c = blobmsg_open_array(&b, "suspend");
+
+	if (power_mem_sleep_read(line, sizeof(line)))
+		for (word = power_word_next(line, &save, &selected); word;
+		     word = power_word_next(NULL, &save, &selected))
+			blobmsg_add_string(&b, NULL, word);
+
+	blobmsg_close_array(&b, c);
+}
 
 static int system_board(struct ubus_context *ctx, struct ubus_object *obj,
                  struct ubus_request_data *req, const char *method,
@@ -284,6 +363,8 @@ static int system_board(struct ubus_context *ctx, struct ubus_object *obj,
 
 		fclose(f);
 	}
+
+	system_board_suspend();
 
 	if ((f = fopen("/usr/lib/os-release", "r")) != NULL)
 	{
