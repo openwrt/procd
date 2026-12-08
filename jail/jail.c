@@ -7855,12 +7855,16 @@ static void post_main(struct uloop_timeout *t)
 			exec_ack_uloop.fd = exec_ack[0];
 			uloop_fd_add(&exec_ack_uloop, ULOOP_READ);
 		}
-		if (read(pipes[0], sig_buf, 1) < 1) {
+		if (xread_byte(pipes[0], sig_buf) < 1) {
+			pid_t pid;
+
 			child_status = 0;
-			if (waitpid(jail_process.pid, &child_status, 0) == jail_process.pid &&
-			    WIFSIGNALED(child_status))
+			do {
+				pid = waitpid(jail_process.pid, &child_status, 0);
+			} while (pid < 0 && errno == EINTR);
+			if (pid == jail_process.pid && WIFSIGNALED(child_status))
 				ERROR("can't read from child: killed by signal %d\n", WTERMSIG(child_status));
-			else if (WIFEXITED(child_status))
+			else if (pid == jail_process.pid && WIFEXITED(child_status))
 				ERROR("can't read from child: exited %d\n", WEXITSTATUS(child_status));
 			else
 				ERROR("can't read from child\n");
