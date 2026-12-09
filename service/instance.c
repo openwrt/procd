@@ -567,6 +567,12 @@ jail_run(struct service_instance *in, char **argv)
 	return argc;
 }
 
+static inline bool
+instance_uses_ujail(struct service_instance *in)
+{
+	return in->has_jail || in->seccomp;
+}
+
 static int
 instance_removepid(struct service_instance *in) {
 	if (!in->pidfile)
@@ -613,7 +619,7 @@ instance_run(struct service_instance *in, int _stdout, int _stderr, int _status)
 	int argc = 1; /* NULL terminated */
 	int rem, _stdin;
 	int jail_argc = in->jail.argc;
-	bool seccomp = !in->trace && !in->has_jail && in->seccomp;
+	bool use_ujail = instance_uses_ujail(in);
 	bool setlbf = _stdout >= 0;
 
 	if (in->nice)
@@ -625,27 +631,24 @@ instance_run(struct service_instance *in, int _stdout, int _stderr, int _status)
 	blobmsg_list_for_each(&in->env, var)
 		setenv(blobmsg_name(var->data), blobmsg_data(var->data), 1);
 
-	if (seccomp)
-		setenv("SECCOMP_FILE", in->seccomp, 1);
-
 	if (setlbf)
 		setenv("LD_PRELOAD", "/lib/libsetlbf.so", 1);
 
 	blobmsg_list_for_each(&in->limits, var)
 		instance_limits(blobmsg_name(var->data), blobmsg_data(var->data));
 
-	if (in->trace || seccomp)
+	if (in->trace)
 		argc += 1;
 
 	if (_status > -1 && in->notify_fd == JAIL_STATUS_FD)
 		in->notify_fd = fcntl(in->notify_fd, F_DUPFD, JAIL_STATUS_FD + 1);
 
-	if (in->has_jail && in->notify_fd > -1) {
+	if (use_ujail && in->notify_fd > -1) {
 		fcntl(in->notify_fd, F_SETFD, 0);
 		jail_argc += 2;
 	}
 
-	if (in->has_jail && in->bundle && in->respawn_run) {
+	if (use_ujail && in->bundle && in->respawn_run) {
 		if (!in->immediately)
 			jail_argc++;
 		if (!in->jail.started_by)
@@ -658,14 +661,12 @@ instance_run(struct service_instance *in, int _stdout, int _stderr, int _status)
 #ifdef SECCOMP_SUPPORT
 	if (in->trace)
 		argv[argc++] = "/sbin/utrace";
-	else if (seccomp)
-		argv[argc++] = "/sbin/seccomp-trace";
 #else
-	if (in->trace || seccomp)
+	if (in->trace)
 		ULOG_WARN("Seccomp support for %s::%s not available\n", in->srv->name, in->name);
 #endif
 
-	if (in->has_jail) {
+	if (use_ujail) {
 		argc = jail_run(in, argv);
 		if (argc != jail_argc)
 			ULOG_WARN("expected %i jail params, used %i for %s::%s\n",
@@ -712,20 +713,20 @@ instance_run(struct service_instance *in, int _stdout, int _stderr, int _status)
 		closefd(_status);
 	}
 
-	if (!in->has_jail && in->user && in->pw_gid && initgroups(in->user, in->pw_gid)) {
+	if (!use_ujail && in->user && in->pw_gid && initgroups(in->user, in->pw_gid)) {
 		ERROR("failed to initgroups() for user %s: %m\n", in->user);
 		exit(127);
 	}
-	if (!in->has_jail && in->gr_gid && setgid(in->gr_gid)) {
+	if (!use_ujail && in->gr_gid && setgid(in->gr_gid)) {
 		ERROR("failed to set group id %d: %m\n", in->gr_gid);
 		exit(127);
 	}
-	if (!in->has_jail && in->uid && setuid(in->uid)) {
+	if (!use_ujail && in->uid && setuid(in->uid)) {
 		ERROR("failed to set user id %d: %m\n", in->uid);
 		exit(127);
 	}
 
-	if (!in->has_jail && in->workdir && chdir(in->workdir)) {
+	if (!use_ujail && in->workdir && chdir(in->workdir)) {
 		ERROR("failed to change directory to %s for %s::%s: %m\n",
 		      in->workdir, in->srv->name, in->name);
 		exit(127);
@@ -1122,7 +1123,7 @@ instance_start(struct service_instance *in)
 		 * would kill ujail before it installs its handlers. Keep the
 		 * signals pending; ujail unblocks them once it can forward them.
 		 */
-		if (!in->has_jail)
+		if (!instance_uses_ujail(in))
 			procd_signal_restore(&oldset);
 		uloop_done();
 		closefd(opipe[0]);
@@ -1279,7 +1280,7 @@ instance_stderr(struct ustream *s, int bytes)
 static int
 instance_term_timeout(struct service_instance *in)
 {
-	if (in->has_jail)
+	if (instance_uses_ujail(in))
 		return in->term_timeout * 2;
 
 	return in->term_timeout;
@@ -1854,15 +1855,17 @@ instance_jail_parse(struct service_instance *in, struct blob_attr *attr)
 	struct jail *jail = &in->jail;
 	struct blobmsg_list_node *var;
 
-	blobmsg_parse(jail_attr, __JAIL_ATTR_MAX, tb,
-		blobmsg_data(attr), blobmsg_data_len(attr));
+	memset(tb, 0, sizeof(tb));
+	if (attr)
+		blobmsg_parse(jail_attr, __JAIL_ATTR_MAX, tb,
+			blobmsg_data(attr), blobmsg_data_len(attr));
 
 	jail->argc = 6;
 
-	if (tb[JAIL_ATTR_REQUIREJAIL] && blobmsg_get_bool(tb[JAIL_ATTR_REQUIREJAIL])) {
+	if (tb[JAIL_ATTR_REQUIREJAIL] && blobmsg_get_bool(tb[JAIL_ATTR_REQUIREJAIL]))
 		in->require_jail = true;
+	if (in->require_jail)
 		jail->argc++;
-	}
 	if (tb[JAIL_ATTR_IMMEDIATELY] && blobmsg_get_bool(tb[JAIL_ATTR_IMMEDIATELY])) {
 		in->immediately = true;
 		jail->argc++;
@@ -2180,6 +2183,8 @@ instance_config_parse(struct service_instance *in)
 
 	if (!in->trace && tb[INSTANCE_ATTR_SECCOMP])
 		in->seccomp = strdup(blobmsg_get_string(tb[INSTANCE_ATTR_SECCOMP]));
+	if (in->seccomp)
+		in->require_jail = true;
 
 	if (tb[INSTANCE_ATTR_SECCOMP_MODE])
 		in->seccomp_mode = strdup(blobmsg_get_string(tb[INSTANCE_ATTR_SECCOMP_MODE]));
@@ -2281,6 +2286,8 @@ instance_config_parse(struct service_instance *in)
 
 	if (!in->trace && tb[INSTANCE_ATTR_JAIL])
 		in->has_jail = instance_jail_parse(in, tb[INSTANCE_ATTR_JAIL]);
+	else if (in->seccomp)
+		instance_jail_parse(in, NULL);
 
 	/*
 	 * The VRF is looked up in our network namespace and its program is
@@ -2293,11 +2300,11 @@ instance_config_parse(struct service_instance *in)
 		return false;
 	}
 
-	if (in->has_jail) {
+	if (in->has_jail || in->seccomp) {
 		r = stat(UJAIL_BIN_PATH, &s);
 		if (r < 0) {
-			if (in->require_jail) {
-				ERROR("Cannot jail service %s::%s. %s: %m (%d)\n",
+			if (in->require_jail || in->seccomp) {
+				ERROR("Cannot start service %s::%s with ujail. %s: %m (%d)\n",
 						in->srv->name, in->name, UJAIL_BIN_PATH, r);
 				return false;
 			}
@@ -2305,6 +2312,14 @@ instance_config_parse(struct service_instance *in)
 			in->has_jail = false;
 		}
 	}
+
+#ifndef SECCOMP_SUPPORT
+	if (in->seccomp) {
+		ERROR("Cannot start service %s::%s with seccomp: support is not available\n",
+			in->srv->name, in->name);
+		return false;
+	}
+#endif
 
 	return true;
 }
