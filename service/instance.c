@@ -613,7 +613,6 @@ instance_run(struct service_instance *in, int _stdout, int _stderr, int _status)
 	int argc = 1; /* NULL terminated */
 	int rem, _stdin;
 	int jail_argc = in->jail.argc;
-	bool seccomp = !in->trace && !in->has_jail && in->seccomp;
 	bool setlbf = _stdout >= 0;
 
 	if (in->nice)
@@ -625,16 +624,13 @@ instance_run(struct service_instance *in, int _stdout, int _stderr, int _status)
 	blobmsg_list_for_each(&in->env, var)
 		setenv(blobmsg_name(var->data), blobmsg_data(var->data), 1);
 
-	if (seccomp)
-		setenv("SECCOMP_FILE", in->seccomp, 1);
-
 	if (setlbf)
 		setenv("LD_PRELOAD", "/lib/libsetlbf.so", 1);
 
 	blobmsg_list_for_each(&in->limits, var)
 		instance_limits(blobmsg_name(var->data), blobmsg_data(var->data));
 
-	if (in->trace || seccomp)
+	if (in->trace)
 		argc += 1;
 
 	if (_status > -1 && in->notify_fd == JAIL_STATUS_FD)
@@ -658,10 +654,8 @@ instance_run(struct service_instance *in, int _stdout, int _stderr, int _status)
 #ifdef SECCOMP_SUPPORT
 	if (in->trace)
 		argv[argc++] = "/sbin/utrace";
-	else if (seccomp)
-		argv[argc++] = "/sbin/seccomp-trace";
 #else
-	if (in->trace || seccomp)
+	if (in->trace)
 		ULOG_WARN("Seccomp support for %s::%s not available\n", in->srv->name, in->name);
 #endif
 
@@ -1854,8 +1848,12 @@ instance_jail_parse(struct service_instance *in, struct blob_attr *attr)
 	struct jail *jail = &in->jail;
 	struct blobmsg_list_node *var;
 
-	blobmsg_parse(jail_attr, __JAIL_ATTR_MAX, tb,
-		blobmsg_data(attr), blobmsg_data_len(attr));
+	/* Without a jail request, ujail only applies the seccomp filter. */
+	if (attr)
+		blobmsg_parse(jail_attr, __JAIL_ATTR_MAX, tb,
+			blobmsg_data(attr), blobmsg_data_len(attr));
+	else
+		memset(tb, 0, sizeof(tb));
 
 	jail->argc = 6;
 
@@ -2279,7 +2277,11 @@ instance_config_parse(struct service_instance *in)
 		}
 	}
 
-	if (!in->trace && tb[INSTANCE_ATTR_JAIL])
+	/*
+	 * ujail applies the seccomp filter, so a service which has one is
+	 * run by ujail even when it asks for no jail.
+	 */
+	if (!in->trace && (tb[INSTANCE_ATTR_JAIL] || in->seccomp))
 		in->has_jail = instance_jail_parse(in, tb[INSTANCE_ATTR_JAIL]);
 
 	/*
@@ -2302,6 +2304,9 @@ instance_config_parse(struct service_instance *in)
 				return false;
 			}
 			P_DEBUG(2, "unable to find %s: %m (%d)\n", UJAIL_BIN_PATH, r);
+			if (in->seccomp)
+				ULOG_WARN("No %s: starting %s::%s without its seccomp filter\n",
+					  UJAIL_BIN_PATH, in->srv->name, in->name);
 			in->has_jail = false;
 		}
 	}
