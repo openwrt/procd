@@ -119,13 +119,7 @@ blobmsg_list_equal(struct blobmsg_list *l1, struct blobmsg_list *l2)
 	n2 = avl_first_element(&l2->avl, n2, avl);
 
 	while (count-- > 0) {
-		int len;
-
-		len = blob_len(n1->data);
-		if (len != blob_len(n2->data))
-			return false;
-
-		if (memcmp(n1->data, n2->data, len) != 0)
+		if (!blob_attr_equal(n1->data, n2->data))
 			return false;
 
 		if (l1->cmp && !l1->cmp(n1, n2))
