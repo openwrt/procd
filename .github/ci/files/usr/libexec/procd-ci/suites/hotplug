@@ -1,0 +1,92 @@
+#!/bin/sh
+
+. /usr/libexec/procd-ci/tap.sh
+
+# hotplug.<subsystem> call runs /etc/hotplug.d/<subsystem>/* as root with
+# the environment sent by the caller. Only the variables of the known
+# callers may reach the scripts, nothing the shell or the shell libraries
+# interpret.
+
+SUB=procd-ci
+DIR=/etc/hotplug.d/$SUB
+SCRIPT=$DIR/10-env
+OUT=/tmp/procd-ci-hotplug.env
+
+setup() {
+	mkdir -p "$DIR" || return 1
+	printf '[ "$ACTION" = procd-ci ] && env > %s.tmp && mv %s.tmp %s\n' \
+		"$OUT" "$OUT" "$OUT" > "$SCRIPT" || return 1
+	ubus -t 5 wait_for "hotplug.$SUB"
+}
+
+hotplug_call() {
+	local i
+
+	rm -f "$OUT"
+	ubus call "hotplug.$SUB" call "$1" || return 1
+	for i in 1 2 3 4 5 6 7 8 9 10; do
+		[ -f "$OUT" ] && return 0
+		sleep 1
+	done
+	echo "hotplug script did not run"
+	return 1
+}
+
+has() {
+	grep -qx "$1" "$OUT"
+}
+
+lacks() {
+	! grep -q "^$1=" "$OUT"
+}
+
+# every entry of hotplug_env_vars[], a missing one breaks a real caller
+known_vars_pass() {
+	hotplug_call '{"env":["ACTION=procd-ci","stratum=2","offset=0.001","freq_drift_ppm=12","poll_interval=64","MACADDR=00:11:22:33:44:55","IPADDR=192.168.1.100","HOSTNAME=client","TFTP_SIZE=4096","TFTP_ADDR=192.168.1.101","TFTP_PATH=/srv/file","DNSMASQ_TAGS=lan"]}' || return 1
+	cat "$OUT"
+	has ACTION=procd-ci && has stratum=2 && has offset=0.001 &&
+		has freq_drift_ppm=12 && has poll_interval=64 &&
+		has MACADDR=00:11:22:33:44:55 && has IPADDR=192.168.1.100 &&
+		has HOSTNAME=client && has TFTP_SIZE=4096 &&
+		has TFTP_ADDR=192.168.1.101 && has TFTP_PATH=/srv/file &&
+		has DNSMASQ_TAGS=lan
+}
+
+# ash re-exports IFS with its default value when it came from the
+# environment, so "lacks IFS" also catches a passed IFS. PATH comes from
+# procd's own environment, which callers cannot override. DNSMASQ_*
+# needs at least one character after the prefix.
+other_vars_dropped() {
+	hotplug_call '{"env":["ACTION=procd-ci","IPKG_INSTROOT=/tmp/procd-ci","INIT_TRACE=1","PS4=procd-ci","JSON_PREFIX=procd_ci_","ENV=/tmp/procd-ci","IFS=x","LD_PRELOAD=/tmp/procd-ci.so","PATH=/tmp/procd-ci","PROCD_CI=1","DNSMASQ_=x"]}' || return 1
+	cat "$OUT"
+	lacks IPKG_INSTROOT && lacks INIT_TRACE && lacks PS4 &&
+		lacks JSON_PREFIX && lacks ENV && lacks IFS && lacks LD_PRELOAD &&
+		lacks PROCD_CI && ! has PATH=/tmp/procd-ci && lacks DNSMASQ_
+}
+
+non_strings_rejected() {
+	! ubus call "hotplug.$SUB" call '{"env":["ACTION=procd-ci",1]}' &&
+		! ubus call "hotplug.$SUB" call '{"env":[["ACTION=procd-ci"]]}'
+}
+
+# synchronous calls are not supported, the script must not run
+async_rejected() {
+	rm -f "$OUT"
+	! ubus call "hotplug.$SUB" call '{"env":["ACTION=procd-ci","ASYNC=0"]}' || return 1
+	sleep 1
+	[ ! -f "$OUT" ]
+}
+
+cleanup() {
+	rm -f "$SCRIPT" "$OUT" "$OUT.tmp"
+	rmdir "$DIR"
+	return 0
+}
+
+tap_check "hotplug.$SUB object appears" setup
+tap_check "known variables reach the script" known_vars_pass
+tap_check "other variables are dropped" other_vars_dropped
+tap_check "non-string env entries are rejected" non_strings_rejected
+tap_check "synchronous calls are rejected" async_rejected
+cleanup
+tap_done
