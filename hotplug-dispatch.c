@@ -193,7 +193,8 @@ static int hotplug_call(struct ubus_context *ctx, struct ubus_object *obj,
 
 	blobmsg_parse(hotplug_policy, __HOTPLUG_MAX, tb, blobmsg_data(msg), blobmsg_len(msg));
 
-	if (!tb[HOTPLUG_ENV])
+	if (!tb[HOTPLUG_ENV] ||
+	    blobmsg_check_array(tb[HOTPLUG_ENV], BLOBMSG_TYPE_STRING) < 0)
 		return UBUS_STATUS_INVALID_ARGUMENT;
 
 	tmpenv = environ;
