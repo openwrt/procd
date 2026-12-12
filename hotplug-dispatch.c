@@ -148,23 +148,64 @@ static int avl_envcmp(const void *k1, const void *k2, void *ptr)
 	return strncmp(k1, k2, (tmp - (char *)k1) + 1);
 }
 
-/* validate NULL-terminated environment variable name */
-static int validate_envvarname(const char *envvarname)
-{
-	const char *tmp = envvarname;
+/*
+ * Variables a hotplug.<subsystem> caller may pass to the scripts.
+ *
+ * The scripts run as root, but the ubus ACLs grant these methods to
+ * unprivileged, jailed daemons (ntpd: hotplug.ntp; dnsmasq: hotplug.dhcp,
+ * hotplug.neigh, hotplug.tftp). Accept only the variables these callers
+ * send, so they cannot set anything the shell or the shell libraries
+ * interpret (IFS, PS4, INIT_TRACE, IPKG_INSTROOT, LD_*, PATH, ...).
+ * An entry ending in '*' matches every longer name with that prefix.
+ */
+static const char * const hotplug_env_vars[] = {
+	"ACTION",
+	/* dnsmasq dhcp-script.sh */
+	"MACADDR", "IPADDR", "HOSTNAME",
+	"TFTP_SIZE", "TFTP_ADDR", "TFTP_PATH",
+	"DNSMASQ_*",
+	/* busybox ntpd-hotplug */
+	"stratum", "offset", "freq_drift_ppm", "poll_interval",
+};
 
-	/* check for illegal characters in env variable name */
-	while (tmp[0] != '\0') {
-		if (!((tmp[0] >= 'a' && tmp[0] <= 'z') ||
-		      (tmp[0] >= 'A' && tmp[0] <= 'Z') ||
-		      (tmp[0] == '_') ||
-		      /* allow numbers unless they are at the first character */
-		      ((tmp != envvarname) && tmp[0] >= '0' && tmp[0] <= '9')))
-			return EINVAL;
-		++tmp;
+static bool hotplug_env_allowed(const char *name, size_t len)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(hotplug_env_vars); i++) {
+		const char *var = hotplug_env_vars[i];
+		size_t vlen = strlen(var);
+
+		if (vlen && var[vlen - 1] == '*') {
+			if (len >= vlen && !strncmp(name, var, vlen - 1))
+				return true;
+		} else if (len == vlen && !strncmp(name, var, len)) {
+			return true;
+		}
 	}
 
-	return 0;
+	return false;
+}
+
+/* validate the name of a NAME=value environment variable */
+static bool validate_envvarname(const char *name, size_t len)
+{
+	size_t i;
+
+	if (!len)
+		return false;
+
+	/* check for illegal characters in env variable name */
+	for (i = 0; i < len; i++) {
+		if (!((name[i] >= 'a' && name[i] <= 'z') ||
+		      (name[i] >= 'A' && name[i] <= 'Z') ||
+		      (name[i] == '_') ||
+		      /* allow numbers unless they are at the first character */
+		      (i && name[i] >= '0' && name[i] <= '9')))
+			return false;
+	}
+
+	return true;
 }
 
 enum {
@@ -223,28 +264,27 @@ static int hotplug_call(struct ubus_context *ctx, struct ubus_object *obj,
 	/* then adding additional variables from ubus call */
 	blobmsg_for_each_attr(cur, tb[HOTPLUG_ENV], rem) {
 		char *enve = blobmsg_get_string(cur);
+		size_t namelen;
+
 		if (!enve)
 			continue;
 
-		if (!strncmp(enve, "LD_", 3))
-			continue;
-
-		if (!strncmp(enve, "PATH=", 5))
-			continue;
-
-		if (strlen(enve) < 3)
-			continue;
+		if (!strcmp(enve, "ASYNC=0"))
+			async = false;
 
 		if (!(tmp = strchr(enve, '=')))
 			continue;
 
-		*tmp = '\0';
-		if (validate_envvarname(enve))
+		namelen = tmp - enve;
+		if (!validate_envvarname(enve, namelen))
 			continue;
-		*tmp = '=';
 
-		if (!strcmp(enve, "ASYNC=0"))
-			async = false;
+		/* the name is checked, log it but not the value */
+		if (!hotplug_env_allowed(enve, namelen)) {
+			DEBUG(2, "hotplug.%s: dropping variable %.*s\n",
+			      subsys, (int)namelen, enve);
+			continue;
+		}
 
 		envle = calloc(1, sizeof(struct envlist));
 		if (!envle)
