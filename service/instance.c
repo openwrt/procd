@@ -1045,6 +1045,12 @@ instance_start(struct service_instance *in)
 	sigset_t oldset;
 	int pid, ret;
 
+	if (service_stop_all_pending()) {
+		P_DEBUG(2, "Not starting instance %s::%s, all services are stopping\n",
+			in->srv->name, in->name);
+		return;
+	}
+
 	if (!avl_is_empty(&in->errors.avl)) {
 		LOG("Not starting instance %s::%s, an error was indicated\n", in->srv->name, in->name);
 		return;
@@ -1270,7 +1276,13 @@ instance_stderr(struct ustream *s, int bytes)
 	               container_of(s, struct service_instance, _stderr.stream));
 }
 
-static int
+bool
+instance_pending(struct service_instance *in)
+{
+	return in->proc.pending || in->cgroup_timeout.pending;
+}
+
+int
 instance_term_timeout(struct service_instance *in)
 {
 	if (in->has_jail)
@@ -1437,6 +1449,8 @@ instance_exit_done(struct service_instance *in)
 		instance_start(in);
 		rc(in->srv->name, "running");
 	}
+
+	service_stop_all_check();
 }
 
 static void
