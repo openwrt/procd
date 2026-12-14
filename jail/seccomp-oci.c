@@ -689,7 +689,10 @@ struct sock_fprog *parseOCIlinuxseccomp(struct blob_attr *msg,
 			}
 		}
 
-		chunks = valid_names ? (valid_names + SECCOMP_CHUNK_NAMES - 1) / SECCOMP_CHUNK_NAMES : 1;
+		if (!valid_names)
+			continue;
+
+		chunks = (valid_names + SECCOMP_CHUNK_NAMES - 1) / SECCOMP_CHUNK_NAMES;
 		sz += chunks * (1 + 1 + arg_instrs) + valid_names;
 	}
 
@@ -702,11 +705,6 @@ struct sock_fprog *parseOCIlinuxseccomp(struct blob_attr *msg,
 
 	if (m > 0)
 		sz += m + 2;
-
-	if (sz < 6) {
-		ERROR("seccomp: filter is empty\n");
-		return NULL;
-	}
 
 	prog = malloc(sizeof(struct sock_fprog));
 	if (!prog) {
@@ -740,8 +738,6 @@ struct sock_fprog *parseOCIlinuxseccomp(struct blob_attr *msg,
 			      tbn, blobmsg_data(cur), blobmsg_len(cur));
 		action = resolve_action(blobmsg_get_string(
 				tbn[OCI_LINUX_SECCOMP_SYSCALLS_ACTION]));
-		if (action == SECCOMP_RET_USER_NOTIF)
-			seccomp_uses_notify = true;
 		if (tbn[OCI_LINUX_SECCOMP_SYSCALLS_ERRNORET]) {
 			uint32_t errnoret;
 
@@ -765,10 +761,13 @@ struct sock_fprog *parseOCIlinuxseccomp(struct blob_attr *msg,
 				++valid_names;
 		}
 
-		if (!valid_names && !tbn[OCI_LINUX_SECCOMP_SYSCALLS_ARGS])
+		if (!valid_names)
 			continue;
 
-		while (names_emitted < valid_names || names_emitted == 0) {
+		if (action == SECCOMP_RET_USER_NOTIF)
+			seccomp_uses_notify = true;
+
+		while (names_emitted < valid_names) {
 			int names_in_chunk;
 			int names_seen;
 
@@ -835,8 +834,6 @@ struct sock_fprog *parseOCIlinuxseccomp(struct blob_attr *msg,
 			assert(idx == next_rule_idx);
 
 			names_emitted += chunk_size;
-			if (!valid_names)
-				break;
 		}
 	}
 
