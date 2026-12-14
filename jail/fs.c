@@ -756,7 +756,7 @@ static int parseOCImountopts(struct blob_attr *msg, unsigned long *mount_flags, 
 		else if (!strcmp("rw", tmp))
 			mf &= ~MS_RDONLY;
 		else if (!strcmp("bind", tmp))
-			mf = MS_BIND;
+			mf |= MS_BIND;
 		else if (!strcmp("rbind", tmp))
 			mf |= MS_BIND | MS_REC;
 		else if (!strcmp("sync", tmp))
