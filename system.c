@@ -21,8 +21,11 @@
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/wait.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <time.h>
 #include <unistd.h>
 #include <stdlib.h>
 
@@ -35,9 +38,27 @@
 #include "watchdog.h"
 #include "service/service.h"
 
+#define POWER_STATE_PATH	"/sys/power/state"
+#define POWER_MEM_SLEEP_PATH	"/sys/power/mem_sleep"
+#define POWER_WAKEUP_IRQ_PATH	"/sys/power/pm_wakeup_irq"
+
+enum suspend_phase {
+	SUSPEND_IDLE,
+	SUSPEND_PREPARE,
+	SUSPEND_ENTER,
+};
+
 static struct blob_buf b;
 static int notify;
 static struct ubus_context *_ctx;
+static struct ubus_notify_request suspend_nreq;
+static struct uloop_process suspend_writer;
+static enum suspend_phase suspend_phase;
+static int64_t suspend_asleep_ns;
+static struct ubus_object *suspend_obj;
+static char *suspend_mem_sleep_prev;
+static char *suspend_state;
+static uint32_t suspend_id;
 static int initramfs;
 
 enum vjson_state {
@@ -133,6 +154,82 @@ static void system_board_riscv(char *isa)
 	blobmsg_add_string(&b, "system", buf);
 }
 #endif
+
+static bool power_line_read(const char *path, char *line, size_t len)
+{
+	bool ret;
+	FILE *f;
+
+	f = fopen(path, "r");
+	if (!f)
+		return false;
+
+	ret = fgets(line, len, f) != NULL;
+	fclose(f);
+
+	return ret;
+}
+
+static char *power_word_next(char *line, char **save, bool *selected)
+{
+	char *word;
+	size_t len;
+
+	word = strtok_r(line, " \n", save);
+	if (!word)
+		return NULL;
+
+	len = strlen(word);
+	*selected = len > 2 && word[0] == '[' && word[len - 1] == ']';
+	if (*selected) {
+		word[len - 1] = '\0';
+		word++;
+	}
+
+	return word;
+}
+
+static bool power_mem_supported(void)
+{
+	char line[256];
+	bool selected;
+	char *save;
+	char *word;
+
+	if (!power_line_read(POWER_STATE_PATH, line, sizeof(line)))
+		return false;
+
+	for (word = power_word_next(line, &save, &selected); word;
+	     word = power_word_next(NULL, &save, &selected))
+		if (!strcmp(word, "mem"))
+			return true;
+
+	return false;
+}
+
+static bool power_mem_sleep_read(char *line, size_t len)
+{
+	return power_mem_supported() &&
+	       power_line_read(POWER_MEM_SLEEP_PATH, line, len);
+}
+
+static void system_board_suspend(void)
+{
+	char line[256];
+	bool selected;
+	char *save;
+	char *word;
+	void *c;
+
+	c = blobmsg_open_array(&b, "suspend");
+
+	if (power_mem_sleep_read(line, sizeof(line)))
+		for (word = power_word_next(line, &save, &selected); word;
+		     word = power_word_next(NULL, &save, &selected))
+			blobmsg_add_string(&b, NULL, word);
+
+	blobmsg_close_array(&b, c);
+}
 
 static int system_board(struct ubus_context *ctx, struct ubus_object *obj,
                  struct ubus_request_data *req, const char *method,
@@ -284,6 +381,8 @@ static int system_board(struct ubus_context *ctx, struct ubus_object *obj,
 
 		fclose(f);
 	}
+
+	system_board_suspend();
 
 	if ((f = fopen("/usr/lib/os-release", "r")) != NULL)
 	{
@@ -476,11 +575,316 @@ static int system_info(struct ubus_context *ctx, struct ubus_object *obj,
 	return UBUS_STATUS_OK;
 }
 
+static int power_write(const char *path, const char *val)
+{
+	int ret = 0;
+	int fd;
+
+	fd = open(path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		return errno;
+
+	if (write(fd, val, strlen(val)) < 0)
+		ret = errno;
+
+	close(fd);
+
+	return ret;
+}
+
+static int64_t timespec_to_ns(const struct timespec *ts)
+{
+	return ts->tv_sec * 1000000000LL + ts->tv_nsec;
+}
+
+static int64_t clock_asleep_ns(void)
+{
+	struct timespec monotonic;
+	struct timespec boottime;
+
+	clock_gettime(CLOCK_MONOTONIC, &monotonic);
+	clock_gettime(CLOCK_BOOTTIME, &boottime);
+
+	return timespec_to_ns(&boottime) - timespec_to_ns(&monotonic);
+}
+
+static uint64_t suspend_asleep_ms(void)
+{
+	int64_t ns = clock_asleep_ns() - suspend_asleep_ns;
+
+	return ns > 0 ? ns / 1000000 : 0;
+}
+
+static void suspend_end(void)
+{
+	free(suspend_mem_sleep_prev);
+	suspend_mem_sleep_prev = NULL;
+	free(suspend_state);
+	suspend_state = NULL;
+	suspend_phase = SUSPEND_IDLE;
+}
+
+static void suspend_wakeup_irq_add(void)
+{
+	unsigned long irq;
+	char line[256];
+	char *end;
+
+	if (!power_line_read(POWER_WAKEUP_IRQ_PATH, line, sizeof(line)))
+		return;
+
+	irq = strtoul(line, &end, 10);
+	if (end == line)
+		return;
+
+	blobmsg_add_u32(&b, "wakeup_irq", irq);
+}
+
+static void suspend_resume_send(int result, uint64_t asleep_ms)
+{
+	int ret;
+
+	blob_buf_init(&b, 0);
+	blobmsg_add_u32(&b, "id", suspend_id);
+	blobmsg_add_u32(&b, "result", result);
+	blobmsg_add_string(&b, "state", suspend_state);
+	blobmsg_add_u64(&b, "asleep_ms", asleep_ms);
+	if (!result)
+		suspend_wakeup_irq_add();
+
+	ret = ubus_notify(_ctx, suspend_obj, "resume", b.head, -1);
+	if (ret)
+		ERROR("Failed to notify resume: %s\n", ubus_strerror(ret));
+
+	suspend_end();
+}
+
+static void suspend_writer_run(void)
+{
+	int ret;
+
+	if (suspend_mem_sleep_prev) {
+		ret = power_write(POWER_MEM_SLEEP_PATH, suspend_state);
+		if (ret)
+			_exit(ret);
+	}
+
+	ret = power_write(POWER_STATE_PATH, "mem");
+
+	if (suspend_mem_sleep_prev)
+		power_write(POWER_MEM_SLEEP_PATH, suspend_mem_sleep_prev);
+
+	_exit(ret);
+}
+
+static void suspend_writer_exit(struct uloop_process *p, int ret)
+{
+	int result = -EINTR;
+
+	if (WIFEXITED(ret))
+		result = -WEXITSTATUS(ret);
+
+	suspend_resume_send(result, suspend_asleep_ms());
+}
+
+static void suspend_writer_start(void)
+{
+	sigset_t oldset;
+	pid_t pid;
+	int err;
+
+	suspend_asleep_ns = clock_asleep_ns();
+
+	procd_signal_block(&oldset);
+
+	pid = fork();
+	if (pid < 0) {
+		err = errno;
+		procd_signal_restore(&oldset);
+		suspend_resume_send(-err, 0);
+		return;
+	}
+
+	if (!pid) {
+		procd_signal_reset();
+		procd_signal_restore(&oldset);
+		suspend_writer_run();
+	}
+
+	procd_signal_restore(&oldset);
+
+	suspend_phase = SUSPEND_ENTER;
+	suspend_writer.pid = pid;
+	suspend_writer.cb = suspend_writer_exit;
+	uloop_process_add(&suspend_writer);
+}
+
+static void suspend_status_cb(struct ubus_notify_request *nreq, int idx,
+			      int ret)
+{
+	if (ret)
+		LOG("Suspend %u: subscriber %08x replied: %s\n", suspend_id,
+		    nreq->id[idx], ubus_strerror(ret));
+}
+
+static void suspend_complete_cb(struct ubus_notify_request *nreq, int idx,
+				int ret)
+{
+	if (nreq->req.status_code) {
+		suspend_end();
+		return;
+	}
+
+	if (!procd_state_running()) {
+		suspend_resume_send(-ECANCELED, 0);
+		return;
+	}
+
+	suspend_writer_start();
+}
+
+static void suspend_notify(void)
+{
+	int ret;
+
+	blob_buf_init(&b, 0);
+	blobmsg_add_u32(&b, "id", suspend_id);
+	blobmsg_add_string(&b, "state", suspend_state);
+
+	ret = ubus_notify_async(_ctx, suspend_obj, "suspend", b.head,
+				&suspend_nreq);
+	if (ret) {
+		ERROR("Failed to notify suspend: %s\n", ubus_strerror(ret));
+		suspend_end();
+		return;
+	}
+
+	suspend_nreq.status_cb = suspend_status_cb;
+	suspend_nreq.complete_cb = suspend_complete_cb;
+	ubus_complete_request_async(_ctx, &suspend_nreq.req);
+}
+
+static void suspend_cancel(void)
+{
+	if (suspend_phase != SUSPEND_PREPARE)
+		return;
+
+	ubus_abort_request(_ctx, &suspend_nreq.req);
+	suspend_resume_send(-ECANCELED, 0);
+}
+
+static int suspend_prepare(struct ubus_object *obj, const char *want,
+			   const char *current)
+{
+	suspend_state = strdup(want ? want : current);
+	if (!suspend_state)
+		return UBUS_STATUS_UNKNOWN_ERROR;
+
+	if (want && strcmp(want, current)) {
+		suspend_mem_sleep_prev = strdup(current);
+		if (!suspend_mem_sleep_prev) {
+			suspend_end();
+			return UBUS_STATUS_UNKNOWN_ERROR;
+		}
+	}
+
+	suspend_obj = obj;
+	suspend_id++;
+	suspend_phase = SUSPEND_PREPARE;
+
+	return 0;
+}
+
+static int suspend_state_check(char *line, size_t len, const char *want,
+			       char **current)
+{
+	bool offered = !want;
+	bool selected;
+	char *save;
+	char *word;
+
+	*current = NULL;
+
+	if (!power_mem_sleep_read(line, len))
+		return UBUS_STATUS_NOT_SUPPORTED;
+
+	for (word = power_word_next(line, &save, &selected); word;
+	     word = power_word_next(NULL, &save, &selected)) {
+		if (selected)
+			*current = word;
+		if (want && !strcmp(word, want))
+			offered = true;
+	}
+
+	if (!*current || !offered)
+		return UBUS_STATUS_NOT_SUPPORTED;
+
+	return 0;
+}
+
 static int system_reboot(struct ubus_context *ctx, struct ubus_object *obj,
 			 struct ubus_request_data *req, const char *method,
 			 struct blob_attr *msg)
 {
+	suspend_cancel();
 	procd_shutdown(RB_AUTOBOOT);
+	return 0;
+}
+
+static int system_poweroff(struct ubus_context *ctx, struct ubus_object *obj,
+			   struct ubus_request_data *req, const char *method,
+			   struct blob_attr *msg)
+{
+	suspend_cancel();
+	procd_shutdown(RB_POWER_OFF);
+	return 0;
+}
+
+enum {
+	SUSPEND_STATE,
+	__SUSPEND_MAX
+};
+
+static const struct blobmsg_policy suspend_policy[__SUSPEND_MAX] = {
+	[SUSPEND_STATE] = { .name = "state", .type = BLOBMSG_TYPE_STRING },
+};
+
+static int system_suspend(struct ubus_context *ctx, struct ubus_object *obj,
+			  struct ubus_request_data *req, const char *method,
+			  struct blob_attr *msg)
+{
+	struct blob_attr *tb[__SUSPEND_MAX];
+	bool start = false;
+	const char *want;
+	char line[256];
+	char *current;
+	int ret;
+
+	blobmsg_parse(suspend_policy, __SUSPEND_MAX, tb,
+		      msg ? blob_data(msg) : NULL, msg ? blob_len(msg) : 0);
+	want = tb[SUSPEND_STATE] ? blobmsg_get_string(tb[SUSPEND_STATE]) : NULL;
+
+	if (!procd_state_running())
+		return UBUS_STATUS_UNKNOWN_ERROR;
+
+	ret = suspend_state_check(line, sizeof(line), want, &current);
+	if (ret)
+		return ret;
+
+	if (suspend_phase == SUSPEND_IDLE) {
+		ret = suspend_prepare(obj, want, current);
+		if (ret)
+			return ret;
+		start = true;
+	}
+
+	blob_buf_init(&b, 0);
+	blobmsg_add_u32(&b, "id", suspend_id);
+	ubus_send_reply(ctx, req, b.head);
+
+	if (start)
+		suspend_notify();
+
 	return 0;
 }
 
@@ -882,6 +1286,8 @@ static const struct ubus_method system_methods[] = {
 	UBUS_METHOD_NOARG("board", system_board),
 	UBUS_METHOD_NOARG("info",  system_info),
 	UBUS_METHOD_NOARG("reboot", system_reboot),
+	UBUS_METHOD_NOARG("poweroff", system_poweroff),
+	UBUS_METHOD("suspend", system_suspend, suspend_policy),
 	UBUS_METHOD("watchdog", watchdog_set, watchdog_policy),
 	UBUS_METHOD("signal", proc_signal, signal_policy),
 	UBUS_METHOD("validate_firmware_image", validate_firmware_image, validate_firmware_image_policy),
