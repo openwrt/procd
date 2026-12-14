@@ -644,6 +644,11 @@ struct sock_fprog *parseOCIlinuxseccomp(struct blob_attr *msg,
 		blobmsg_parse(oci_linux_seccomp_syscalls_policy,
 			      __OCI_LINUX_SECCOMP_SYSCALLS_MAX,
 			      tbn, blobmsg_data(cur), blobmsg_len(cur));
+		if (!tbn[OCI_LINUX_SECCOMP_SYSCALLS_ACTION]) {
+			ERROR("seccomp: syscall rule has no action\n");
+			return NULL;
+		}
+
 		blobmsg_for_each_attr(curn, tbn[OCI_LINUX_SECCOMP_SYSCALLS_NAMES], remn) {
 			sc = find_syscall(blobmsg_get_string(curn));
 			if (sc == -1) {
