@@ -683,13 +683,38 @@ static void hotplug_handler_debug(struct blob_attr *data)
 	free(str);
 }
 
+static bool hotplug_path_has_dotdot(const char *path)
+{
+	const char *s = path;
+
+	while ((s = strstr(s, "..")) != NULL) {
+		if ((s == path || s[-1] == '/') && (s[2] == '\0' || s[2] == '/'))
+			return true;
+		s += 2;
+	}
+
+	return false;
+}
+
 static void hotplug_handler(struct uloop_fd *u, unsigned int ev)
 {
+	struct sockaddr_nl nls = {};
+	socklen_t nlslen = sizeof(nls);
 	int i = 0;
 	static char buf[4096];
-	int len = recv(u->fd, buf, sizeof(buf) - 1, MSG_DONTWAIT);
+	int len = recvfrom(u->fd, buf, sizeof(buf) - 1, MSG_DONTWAIT,
+			   (struct sockaddr *)&nls, &nlslen);
 	if (len < 1)
 		return;
+
+	/*
+	 * Any process with CAP_NET_ADMIN can send messages to the uevent
+	 * multicast group. Only trust the kernel, which uses port id 0.
+	 */
+	if (nlslen != sizeof(nls) || nls.nl_pid != 0) {
+		P_DEBUG(2, "Ignoring uevent from port id %u\n", nls.nl_pid);
+		return;
+	}
 
 	buf[len] = '\0';
 
@@ -700,6 +725,11 @@ static void hotplug_handler(struct uloop_fd *u, unsigned int ev)
 
 		if (e) {
 			*e = '\0';
+			/* the rules create and delete /dev/%DEVNAME% */
+			if (!strcmp(&buf[i], "DEVNAME") && hotplug_path_has_dotdot(&e[1])) {
+				ERROR("Ignoring uevent with invalid DEVNAME\n");
+				return;
+			}
 			blobmsg_add_string(&b, &buf[i], &e[1]);
 		}
 		i += l;
