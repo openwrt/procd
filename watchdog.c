@@ -47,6 +47,20 @@ static void watchdog_timeout_cb(struct uloop_timeout *t)
 	uloop_timeout_set(t, wdt_frequency * 1000);
 }
 
+static void watchdog_frequency_clamp(void)
+{
+	int freq = wdt_drv_timeout / 2;
+
+	if (freq < 1)
+		freq = 1;
+
+	if (wdt_frequency > freq) {
+		wdt_frequency = freq;
+		if (wdt_timeout.pending)
+			watchdog_timeout_cb(&wdt_timeout);
+	}
+}
+
 static int watchdog_open(bool cloexec)
 {
 	char *env = getenv("WDTFD");
@@ -89,16 +103,20 @@ static void watchdog_close(bool with_release)
 
 static int watchdog_set_drv_timeout(void)
 {
+	int ret = 0;
+
 	if (wdt_fd < 0)
 		return -1;
 
-	if (!ioctl(wdt_fd, WDIOC_SETTIMEOUT, &wdt_drv_timeout))
-		return 0;
+	if (ioctl(wdt_fd, WDIOC_SETTIMEOUT, &wdt_drv_timeout)) {
+		ERROR("WDT failed to set timeout %ds: %m\n", wdt_drv_timeout);
+		ioctl(wdt_fd, WDIOC_GETTIMEOUT, &wdt_drv_timeout);
+		ret = -1;
+	}
 
-	ERROR("WDT failed to set timeout %ds: %m\n", wdt_drv_timeout);
-	ioctl(wdt_fd, WDIOC_GETTIMEOUT, &wdt_drv_timeout);
+	watchdog_frequency_clamp();
 
-	return -1;
+	return ret;
 }
 
 static void watchdog_print_status(void)
@@ -167,6 +185,8 @@ int watchdog_timeout(int timeout)
 
 		if (wdt_fd >= 0)
 			watchdog_set_drv_timeout();
+		else
+			watchdog_frequency_clamp();
 	}
 
 	return wdt_drv_timeout;
@@ -177,6 +197,7 @@ int watchdog_frequency(int frequency)
 	if (frequency) {
 		DEBUG(4, "Set watchdog frequency: %ds\n", frequency);
 		wdt_frequency = frequency;
+		watchdog_frequency_clamp();
 	}
 
 	return wdt_frequency;

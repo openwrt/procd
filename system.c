@@ -504,32 +504,29 @@ static int watchdog_set(struct ubus_context *ctx, struct ubus_object *obj,
 			struct blob_attr *msg)
 {
 	struct blob_attr *tb[__WDT_MAX];
+	unsigned int freq = 0;
+	unsigned int timeout;
+	unsigned int curfreq;
 	const char *status;
 
 	if (!msg)
 		return UBUS_STATUS_INVALID_ARGUMENT;
 
 	blobmsg_parse(watchdog_policy, __WDT_MAX, tb, blob_data(msg), blob_len(msg));
-	if (tb[WDT_FREQUENCY]) {
-		unsigned int timeout = tb[WDT_TIMEOUT] ? blobmsg_get_u32(tb[WDT_TIMEOUT]) :
-						watchdog_timeout(0);
-		unsigned int freq = blobmsg_get_u32(tb[WDT_FREQUENCY]);
-
-		if (freq) {
-			if (freq > timeout / 2)
-				freq = timeout / 2;
-			watchdog_frequency(freq);
-		}
-	}
+	if (tb[WDT_FREQUENCY])
+		freq = blobmsg_get_u32(tb[WDT_FREQUENCY]);
 
 	if (tb[WDT_TIMEOUT]) {
-		unsigned int timeout = blobmsg_get_u32(tb[WDT_TIMEOUT]);
-		unsigned int frequency = watchdog_frequency(0);
+		timeout = blobmsg_get_u32(tb[WDT_TIMEOUT]);
+		curfreq = freq ? freq : watchdog_frequency(0);
 
-		if (timeout <= frequency)
-			timeout = frequency * 2;
+		if (timeout <= curfreq)
+			timeout = curfreq * 2;
 		watchdog_timeout(timeout);
 	}
+
+	if (freq)
+		watchdog_frequency(freq);
 
 	if (tb[WDT_MAGICCLOSE])
 		watchdog_set_magicclose(blobmsg_get_bool(tb[WDT_MAGICCLOSE]));
