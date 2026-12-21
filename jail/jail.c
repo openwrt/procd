@@ -5141,6 +5141,87 @@ static void container_exec_done_reap(struct uloop_process *p, int wstatus)
 	free(e);
 }
 
+static bool jail_inproc_seccomp(void);
+static bool jail_ptrace_seccomp(void);
+static bool seccomp_target_is_static(pid_t pid);
+static bool seccomp_main_trackable(pid_t pid);
+
+static int container_exec_seccomp_trace(pid_t pid)
+{
+	struct seccomp_trace_opts t = {
+		.mode = opts.seccomp_mode,
+		.name = opts.name,
+		.log_fd = opts.seccomp_log ?
+			open(opts.seccomp_log, O_WRONLY | O_CREAT | O_APPEND, 0644) : -1,
+		.main_boundary = (opts.seccomp_mode == SECCOMP_MODE_TRACE),
+	};
+	int rc = seccomp_trace_run(pid, &t);
+
+	if (t.log_fd >= 0)
+		close(t.log_fd);
+	return rc;
+}
+
+static int container_exec_seccomp_handshake(pid_t pid, bool *traced)
+{
+	struct sock_fprog *aprog;
+	int status, rc;
+
+	while (waitpid(pid, &status, 0) < 0)
+		if (errno != EINTR)
+			return -1;
+	if (!WIFSTOPPED(status))
+		return -1;
+
+	if (opts.seccomp_mode == SECCOMP_MODE_TRACE) {
+		*traced = true;
+		return container_exec_seccomp_trace(pid);
+	}
+	if (opts.seccomp_mode == SECCOMP_MODE_ENFORCE &&
+	    seccomp_target_is_static(pid) &&
+	    opts.ociseccomp_init && seccomp_main_trackable(pid)) {
+		if (seccomp_inject(pid, opts.ociseccomp_init) ||
+		    seccomp_run_to_main(pid) ||
+		    (opts.ociseccomp_delta_main &&
+		     seccomp_inject(pid, opts.ociseccomp_delta_main)))
+			goto fail;
+		return ptrace(PTRACE_DETACH, pid, 0, 0) ? -1 : 0;
+	}
+	if (opts.seccomp_mode == SECCOMP_MODE_ENFORCE &&
+	    (seccomp_target_is_static(pid) || !opts.ociseccomp_linker)) {
+		if (seccomp_inject(pid, opts.ociseccomp))
+			goto fail;
+		return ptrace(PTRACE_DETACH, pid, 0, 0) ? -1 : 0;
+	}
+	if ((opts.seccomp_mode == SECCOMP_MODE_ENFORCE && opts.ociseccomp_linker &&
+	     seccomp_inject(pid, opts.ociseccomp_linker)) ||
+	    seccomp_run_to_entry(pid))
+		goto fail;
+	if (opts.seccomp_mode == SECCOMP_MODE_AUDIT ||
+	    opts.seccomp_mode == SECCOMP_MODE_COMPLAIN) {
+		aprog = seccomp_oci_audit_filter(opts.ociseccomp);
+		if (!aprog)
+			goto fail;
+		rc = seccomp_inject(pid, aprog);
+		free(aprog->filter);
+		free(aprog);
+		if (rc)
+			goto fail;
+		*traced = true;
+		return container_exec_seccomp_trace(pid);
+	}
+	if ((opts.ociseccomp_delta_entry &&
+	     seccomp_inject(pid, opts.ociseccomp_delta_entry)) ||
+	    seccomp_run_to_main_from_entry(pid) < 0 ||
+	    (opts.ociseccomp_delta_main &&
+	     seccomp_inject(pid, opts.ociseccomp_delta_main)))
+		goto fail;
+	return ptrace(PTRACE_DETACH, pid, 0, 0) ? -1 : 0;
+fail:
+	ptrace(PTRACE_KILL, pid, 0, 0);
+	return -1;
+}
+
 static int
 container_handle_exec(struct ubus_context *ctx, struct ubus_object *obj,
 		      struct ubus_request_data *req, const char *method,
@@ -5250,8 +5331,11 @@ container_handle_exec(struct ubus_context *ctx, struct ubus_object *obj,
 		terminal = blobmsg_get_bool(tb[CONTAINER_EXEC_ATTR_TERMINAL]);
 	if (tb[CONTAINER_EXEC_ATTR_CONSOLE_SOCKET])
 		console_socket = blobmsg_get_string(tb[CONTAINER_EXEC_ATTR_CONSOLE_SOCKET]);
-	if (tb[CONTAINER_EXEC_ATTR_NO_NEW_PRIVS])
-		exec_nnp = blobmsg_get_bool(tb[CONTAINER_EXEC_ATTR_NO_NEW_PRIVS]);
+	if (tb[CONTAINER_EXEC_ATTR_NO_NEW_PRIVS]) {
+		bool req_nnp = blobmsg_get_bool(tb[CONTAINER_EXEC_ATTR_NO_NEW_PRIVS]);
+		if (req_nnp || (!opts.no_new_privs && opts.landlock.n == 0))
+			exec_nnp = req_nnp;
+	}
 	if (tb[CONTAINER_EXEC_ATTR_CAPABILITIES]) {
 		memset(&exec_capset, 0, sizeof(exec_capset));
 		if (parseOCIcapabilities(&exec_capset,
@@ -5377,46 +5461,22 @@ container_handle_exec(struct ubus_context *ctx, struct ubus_object *obj,
 	}
 
 	if (exec_pid == 0) {
+		struct sock_fprog *seccomp_prog =
+			opts.ociseccomp_linker ?: opts.ociseccomp;
 		int wstatus;
-		int slave_fd = -1;
 
 		close(pipe_fds[0]);
 		for (i = 0; i < (int)ARRAY_SIZE(ns_names); i++) {
 			if (ns_fds[i] < 0)
 				continue;
-			/*
-			 * the cgroup namespace hides our own cgroup, which the
-			 * kernel needs to see to honour CLONE_INTO_CGROUP, so
-			 * the grandchild joins it once it has been placed
-			 */
-			if (ns_flags[i] == CLONE_NEWCGROUP)
+			if (ns_flags[i] == CLONE_NEWCGROUP ||
+			    ns_flags[i] == CLONE_NEWNS)
 				continue;
 
 			if (setns(ns_fds[i], ns_flags[i]) < 0) {
 				ERROR("exec: setns(%s): %m\n", ns_names[i]);
 				_exit(126);
 			}
-		}
-
-		if (terminal && console_sock_fd >= 0) {
-			int master_fd;
-			char *slave_name;
-
-			master_fd = posix_openpt(O_RDWR | O_NOCTTY);
-			if (master_fd < 0)
-				_exit(126);
-			if (grantpt(master_fd) || unlockpt(master_fd))
-				_exit(126);
-			slave_name = ptsname(master_fd);
-			if (!slave_name)
-				_exit(126);
-			slave_fd = open(slave_name, O_RDWR | O_NOCTTY);
-			if (slave_fd < 0)
-				_exit(126);
-			if (sendmsg_console_fd(console_sock_fd, master_fd, slave_name) < 0)
-				_exit(126);
-			close(console_sock_fd);
-			close(master_fd);
 		}
 
 		{
@@ -5435,13 +5495,38 @@ container_handle_exec(struct ubus_context *ctx, struct ubus_object *obj,
 		}
 
 		if (grandchild == 0) {
+			int slave_fd = -1;
 			int j;
 
 			for (j = 0; j < (int)ARRAY_SIZE(ns_names); j++) {
-				if (ns_flags[j] != CLONE_NEWCGROUP || ns_fds[j] < 0)
+				if ((ns_flags[j] != CLONE_NEWCGROUP &&
+				     ns_flags[j] != CLONE_NEWNS) ||
+				    ns_fds[j] < 0)
 					continue;
-				if (setns(ns_fds[j], CLONE_NEWCGROUP) < 0)
+				if (setns(ns_fds[j], ns_flags[j]) < 0)
 					_exit(127);
+			}
+
+			if (terminal && console_sock_fd >= 0) {
+				int master_fd;
+				char *slave_name;
+
+				master_fd = posix_openpt(O_RDWR | O_NOCTTY);
+				if (master_fd < 0)
+					_exit(126);
+				if (grantpt(master_fd) || unlockpt(master_fd))
+					_exit(126);
+				slave_name = ptsname(master_fd);
+				if (!slave_name)
+					_exit(126);
+				slave_fd = open(slave_name, O_RDWR | O_NOCTTY);
+				if (slave_fd < 0)
+					_exit(126);
+				if (sendmsg_console_fd(console_sock_fd, master_fd,
+						       slave_name) < 0)
+					_exit(126);
+				close(console_sock_fd);
+				close(master_fd);
 			}
 
 			for (j = 0; j < RLIM_NLIMITS; j++)
@@ -5470,6 +5555,11 @@ container_handle_exec(struct ubus_context *ctx, struct ubus_object *obj,
 			}
 			if (exec_set_umask)
 				umask(exec_umask);
+
+			if (seccomp_prog && jail_inproc_seccomp() && !exec_nnp &&
+			    applyOCIlinuxseccomp(seccomp_prog, opts.name,
+						 opts.ocibundle))
+				_exit(127);
 
 			if ((uid || gid || exec_num_additional_gids) &&
 			    exec_capset.apply) {
@@ -5518,7 +5608,20 @@ container_handle_exec(struct ubus_context *ctx, struct ubus_object *obj,
 				ERROR("exec: chdir(%s): %m\n", cwd);
 				_exit(127);
 			}
+			if (opts.landlock.n > 0 && landlock_apply(&opts.landlock)) {
+				ERROR("exec: landlock_apply failed\n");
+				_exit(127);
+			}
+			if (seccomp_prog && jail_inproc_seccomp() && exec_nnp &&
+			    applyOCIlinuxseccomp(seccomp_prog, opts.name,
+						 opts.ocibundle))
+				_exit(127);
 			syscall(SYS_close_range, 3, ~0U, CLOSE_RANGE_CLOEXEC);
+			if (jail_ptrace_seccomp() &&
+			    ptrace(PTRACE_TRACEME, 0, 0, 0)) {
+				ERROR("exec: PTRACE_TRACEME failed: %m\n");
+				_exit(127);
+			}
 			if (env)
 				execvpe(args[0], args, env);
 			else
@@ -5527,11 +5630,21 @@ container_handle_exec(struct ubus_context *ctx, struct ubus_object *obj,
 			_exit(127);
 		}
 
-		if (slave_fd >= 0)
-			close(slave_fd);
+		if (console_sock_fd >= 0)
+			close(console_sock_fd);
 
 		(void)!write(pipe_fds[1], &grandchild, sizeof(grandchild));
 		close(pipe_fds[1]);
+
+		if (jail_ptrace_seccomp()) {
+			bool traced = false;
+			int hrc = container_exec_seccomp_handshake(grandchild, &traced);
+
+			if (hrc < 0)
+				_exit(126);
+			if (traced)
+				_exit(hrc ? 126 : 0);
+		}
 
 		if (waitpid(grandchild, &wstatus, 0) < 0) {
 			ERROR("exec: waitpid(%d): %m\n", grandchild);
