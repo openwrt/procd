@@ -5957,7 +5957,7 @@ static void emit_instance_event(const char *event)
 		ubus_send_event(parent_ctx, event, notify_buf.head);
 }
 
-static void free_and_exit(int ret)
+static void __attribute__((noreturn)) free_and_exit(int ret)
 {
 	if (!exit_from_child && !stop_announced && !jail_restarting())
 		notify_signal(opts.notify_fd);
