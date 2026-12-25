@@ -5146,6 +5146,88 @@ static bool jail_ptrace_seccomp(void);
 static bool seccomp_target_is_static(pid_t pid);
 static bool seccomp_main_trackable(pid_t pid);
 
+/*
+ * Phased seccomp injection for a ptrace-stopped process, shared by the
+ * jail start handshake and container exec. Callers only reach it in
+ * SECCOMP_MODE_ENFORCE.
+ */
+static int seccomp_enforce_handshake(pid_t pid)
+{
+	if (seccomp_target_is_static(pid)) {
+		if (opts.ociseccomp_init &&
+		    seccomp_main_trackable(pid)) {
+			if (seccomp_inject(pid, opts.ociseccomp_init)) {
+				ERROR("seccomp-inject: failed to arm init filter\n");
+				goto kill;
+			}
+			if (seccomp_run_to_main(pid)) {
+				ERROR("seccomp-inject: failed to reach main\n");
+				goto kill;
+			}
+			if (opts.ociseccomp_delta_main &&
+			    seccomp_inject(pid, opts.ociseccomp_delta_main)) {
+				ERROR("seccomp-inject: failed to arm main delta\n");
+				goto kill;
+			}
+		} else if (seccomp_inject(pid, opts.ociseccomp)) {
+			ERROR("seccomp-inject: failed to arm filter\n");
+			goto kill;
+		}
+
+		if (ptrace(PTRACE_DETACH, pid, 0, 0)) {
+			ERROR("seccomp-inject: PTRACE_DETACH: %m\n");
+			return -1;
+		}
+
+		return 0;
+	}
+
+	if (!opts.ociseccomp_linker) {
+		if (seccomp_inject(pid, opts.ociseccomp)) {
+			ERROR("seccomp-inject: failed to arm filter\n");
+			goto kill;
+		}
+		if (ptrace(PTRACE_DETACH, pid, 0, 0)) {
+			ERROR("seccomp-inject: PTRACE_DETACH: %m\n");
+			return -1;
+		}
+
+		return 0;
+	}
+
+	if (seccomp_inject(pid, opts.ociseccomp_linker)) {
+		ERROR("seccomp-inject: failed to arm linker filter\n");
+		goto kill;
+	}
+	if (seccomp_run_to_entry(pid)) {
+		ERROR("seccomp-inject: failed to reach entry point\n");
+		goto kill;
+	}
+	if (opts.ociseccomp_delta_entry &&
+	    seccomp_inject(pid, opts.ociseccomp_delta_entry)) {
+		ERROR("seccomp-inject: failed to arm entry delta\n");
+		goto kill;
+	}
+	if (seccomp_run_to_main_from_entry(pid) < 0) {
+		ERROR("seccomp-inject: failed to reach main\n");
+		goto kill;
+	}
+	if (opts.ociseccomp_delta_main &&
+	    seccomp_inject(pid, opts.ociseccomp_delta_main)) {
+		ERROR("seccomp-inject: failed to arm main delta\n");
+		goto kill;
+	}
+	if (ptrace(PTRACE_DETACH, pid, 0, 0)) {
+		ERROR("seccomp-inject: PTRACE_DETACH: %m\n");
+		return -1;
+	}
+
+	return 0;
+kill:
+	ptrace(PTRACE_KILL, pid, 0, 0);
+	return -1;
+}
+
 static int container_exec_seccomp_handshake(pid_t pid, int *exit_code)
 {
 	int status;
@@ -5163,39 +5245,7 @@ static int container_exec_seccomp_handshake(pid_t pid, int *exit_code)
 		return -1;
 	}
 
-	if (opts.seccomp_mode == SECCOMP_MODE_ENFORCE &&
-	    seccomp_target_is_static(pid) &&
-	    opts.ociseccomp_init && seccomp_main_trackable(pid)) {
-		if (seccomp_inject(pid, opts.ociseccomp_init) ||
-		    seccomp_run_to_main(pid) ||
-		    (opts.ociseccomp_delta_main &&
-		     seccomp_inject(pid, opts.ociseccomp_delta_main)))
-			goto fail;
-		return ptrace(PTRACE_DETACH, pid, 0, 0) ? -1 : 0;
-	}
-	if (opts.seccomp_mode == SECCOMP_MODE_ENFORCE &&
-	    (seccomp_target_is_static(pid) || !opts.ociseccomp_linker)) {
-		if (seccomp_inject(pid, opts.ociseccomp))
-			goto fail;
-		return ptrace(PTRACE_DETACH, pid, 0, 0) ? -1 : 0;
-	}
-	if ((opts.seccomp_mode == SECCOMP_MODE_ENFORCE && opts.ociseccomp_linker &&
-	     seccomp_inject(pid, opts.ociseccomp_linker)) ||
-	    seccomp_run_to_entry(pid))
-		goto fail;
-	if (opts.ociseccomp_delta_entry &&
-	     seccomp_inject(pid, opts.ociseccomp_delta_entry)) {
-		ptrace(PTRACE_KILL, pid, 0, 0);
-		return -1;
-	}
-	if (seccomp_run_to_main_from_entry(pid) < 0 ||
-	    (opts.ociseccomp_delta_main &&
-	     seccomp_inject(pid, opts.ociseccomp_delta_main)))
-		goto fail;
-	return ptrace(PTRACE_DETACH, pid, 0, 0) ? -1 : 0;
-fail:
-	ptrace(PTRACE_KILL, pid, 0, 0);
-	return -1;
+	return seccomp_enforce_handshake(pid);
 }
 
 static int
@@ -5547,6 +5597,13 @@ container_handle_exec(struct ubus_context *ctx, struct ubus_object *obj,
 			if (exec_set_umask)
 				umask(exec_umask);
 
+			/* close inherited descriptors before arming any
+			 * seccomp filter, like post_start_hook() does: a
+			 * profile that denies close_range would otherwise
+			 * leak them into the container or break every exec
+			 */
+			syscall(SYS_close_range, 3, ~0U, CLOSE_RANGE_CLOEXEC);
+
 			if (seccomp_prog && jail_inproc_seccomp() && !exec_nnp &&
 			    applyOCIlinuxseccomp(seccomp_prog, opts.name,
 						 opts.ocibundle))
@@ -5607,7 +5664,6 @@ container_handle_exec(struct ubus_context *ctx, struct ubus_object *obj,
 			    applyOCIlinuxseccomp(seccomp_prog, opts.name,
 						 opts.ocibundle))
 				_exit(127);
-			syscall(SYS_close_range, 3, ~0U, CLOSE_RANGE_CLOEXEC);
 			if (jail_ptrace_seccomp() &&
 			    ptrace(PTRACE_TRACEME, 0, 0, 0)) {
 				ERROR("exec: PTRACE_TRACEME failed: %m\n");
@@ -7154,57 +7210,8 @@ static int jail_seccomp_handshake(void)
 		jail_seccomp_run();
 	}
 
-	if (opts.seccomp_mode == SECCOMP_MODE_ENFORCE &&
-	    seccomp_target_is_static(jail_process.pid)) {
-		if (opts.ociseccomp_init &&
-		    seccomp_main_trackable(jail_process.pid)) {
-			if (seccomp_inject(jail_process.pid, opts.ociseccomp_init)) {
-				ERROR("seccomp-inject: failed to arm init filter\n");
-				ptrace(PTRACE_KILL, jail_process.pid, 0, 0);
-				return -1;
-			}
-			if (seccomp_run_to_main(jail_process.pid)) {
-				ERROR("seccomp-inject: failed to reach main\n");
-				ptrace(PTRACE_KILL, jail_process.pid, 0, 0);
-				return -1;
-			}
-			if (opts.ociseccomp_delta_main &&
-			    seccomp_inject(jail_process.pid, opts.ociseccomp_delta_main)) {
-				ERROR("seccomp-inject: failed to arm main delta\n");
-				ptrace(PTRACE_KILL, jail_process.pid, 0, 0);
-				return -1;
-			}
-		} else if (seccomp_inject(jail_process.pid, opts.ociseccomp)) {
-			ERROR("seccomp-inject: failed to arm filter\n");
-			ptrace(PTRACE_KILL, jail_process.pid, 0, 0);
-			return -1;
-		}
-		if (ptrace(PTRACE_DETACH, jail_process.pid, 0, 0)) {
-			ERROR("seccomp-inject: PTRACE_DETACH: %m\n");
-			return -1;
-		}
-		return 0;
-	}
-
-	if (opts.seccomp_mode == SECCOMP_MODE_ENFORCE && !opts.ociseccomp_linker) {
-		if (seccomp_inject(jail_process.pid, opts.ociseccomp)) {
-			ERROR("seccomp-inject: failed to arm filter\n");
-			ptrace(PTRACE_KILL, jail_process.pid, 0, 0);
-			return -1;
-		}
-		if (ptrace(PTRACE_DETACH, jail_process.pid, 0, 0)) {
-			ERROR("seccomp-inject: PTRACE_DETACH: %m\n");
-			return -1;
-		}
-		return 0;
-	}
-
-	if (opts.seccomp_mode == SECCOMP_MODE_ENFORCE && opts.ociseccomp_linker &&
-	    seccomp_inject(jail_process.pid, opts.ociseccomp_linker)) {
-		ERROR("seccomp-inject: failed to arm linker filter\n");
-		ptrace(PTRACE_KILL, jail_process.pid, 0, 0);
-		return -1;
-	}
+	if (opts.seccomp_mode == SECCOMP_MODE_ENFORCE)
+		return seccomp_enforce_handshake(jail_process.pid);
 
 	if (seccomp_run_to_entry(jail_process.pid)) {
 		ERROR("seccomp-inject: failed to reach entry point\n");
@@ -7231,15 +7238,8 @@ static int jail_seccomp_handshake(void)
 		jail_seccomp_run();
 	}
 
-	if (opts.seccomp_mode == SECCOMP_MODE_ENFORCE) {
-		if (opts.ociseccomp_delta_entry &&
-		    seccomp_inject(jail_process.pid, opts.ociseccomp_delta_entry)) {
-			ERROR("seccomp-inject: failed to arm entry delta\n");
-			ptrace(PTRACE_KILL, jail_process.pid, 0, 0);
-			return -1;
-		}
-	} else if (opts.ociseccomp_init &&
-		   seccomp_inject(jail_process.pid, opts.ociseccomp_init)) {
+	if (opts.ociseccomp_init &&
+	    seccomp_inject(jail_process.pid, opts.ociseccomp_init)) {
 		ERROR("seccomp-inject: failed to arm init filter\n");
 		ptrace(PTRACE_KILL, jail_process.pid, 0, 0);
 		return -1;
@@ -7252,14 +7252,7 @@ static int jail_seccomp_handshake(void)
 		return -1;
 	}
 
-	if (opts.seccomp_mode == SECCOMP_MODE_ENFORCE) {
-		if (opts.ociseccomp_delta_main &&
-		    seccomp_inject(jail_process.pid, opts.ociseccomp_delta_main)) {
-			ERROR("seccomp-inject: failed to arm main delta\n");
-			ptrace(PTRACE_KILL, jail_process.pid, 0, 0);
-			return -1;
-		}
-	} else if (seccomp_inject(jail_process.pid, opts.ociseccomp)) {
+	if (seccomp_inject(jail_process.pid, opts.ociseccomp)) {
 		ERROR("seccomp-inject: failed to arm filter\n");
 		ptrace(PTRACE_KILL, jail_process.pid, 0, 0);
 		return -1;
