@@ -5146,37 +5146,23 @@ static bool jail_ptrace_seccomp(void);
 static bool seccomp_target_is_static(pid_t pid);
 static bool seccomp_main_trackable(pid_t pid);
 
-static int container_exec_seccomp_trace(pid_t pid)
+static int container_exec_seccomp_handshake(pid_t pid, int *exit_code)
 {
-	struct seccomp_trace_opts t = {
-		.mode = opts.seccomp_mode,
-		.name = opts.name,
-		.log_fd = opts.seccomp_log ?
-			open(opts.seccomp_log, O_WRONLY | O_CREAT | O_APPEND, 0644) : -1,
-		.main_boundary = (opts.seccomp_mode == SECCOMP_MODE_TRACE),
-	};
-	int rc = seccomp_trace_run(pid, &t);
+	int status;
 
-	if (t.log_fd >= 0)
-		close(t.log_fd);
-	return rc;
-}
-
-static int container_exec_seccomp_handshake(pid_t pid, bool *traced)
-{
-	struct sock_fprog *aprog;
-	int status, rc;
-
+	*exit_code = 126;
 	while (waitpid(pid, &status, 0) < 0)
 		if (errno != EINTR)
 			return -1;
-	if (!WIFSTOPPED(status))
+	if (!WIFSTOPPED(status)) {
+		/* the child already ran: a failed execvpe() or a setup error
+		 * exits 127 there, and that status has to survive
+		 */
+		*exit_code = WIFEXITED(status) ? WEXITSTATUS(status) :
+				      128 + WTERMSIG(status);
 		return -1;
-
-	if (opts.seccomp_mode == SECCOMP_MODE_TRACE) {
-		*traced = true;
-		return container_exec_seccomp_trace(pid);
 	}
+
 	if (opts.seccomp_mode == SECCOMP_MODE_ENFORCE &&
 	    seccomp_target_is_static(pid) &&
 	    opts.ociseccomp_init && seccomp_main_trackable(pid)) {
@@ -5197,22 +5183,12 @@ static int container_exec_seccomp_handshake(pid_t pid, bool *traced)
 	     seccomp_inject(pid, opts.ociseccomp_linker)) ||
 	    seccomp_run_to_entry(pid))
 		goto fail;
-	if (opts.seccomp_mode == SECCOMP_MODE_AUDIT ||
-	    opts.seccomp_mode == SECCOMP_MODE_COMPLAIN) {
-		aprog = seccomp_oci_audit_filter(opts.ociseccomp);
-		if (!aprog)
-			goto fail;
-		rc = seccomp_inject(pid, aprog);
-		free(aprog->filter);
-		free(aprog);
-		if (rc)
-			goto fail;
-		*traced = true;
-		return container_exec_seccomp_trace(pid);
+	if (opts.ociseccomp_delta_entry &&
+	     seccomp_inject(pid, opts.ociseccomp_delta_entry)) {
+		ptrace(PTRACE_KILL, pid, 0, 0);
+		return -1;
 	}
-	if ((opts.ociseccomp_delta_entry &&
-	     seccomp_inject(pid, opts.ociseccomp_delta_entry)) ||
-	    seccomp_run_to_main_from_entry(pid) < 0 ||
+	if (seccomp_run_to_main_from_entry(pid) < 0 ||
 	    (opts.ociseccomp_delta_main &&
 	     seccomp_inject(pid, opts.ociseccomp_delta_main)))
 		goto fail;
@@ -5266,6 +5242,13 @@ container_handle_exec(struct ubus_context *ctx, struct ubus_object *obj,
 		return UBUS_STATUS_INVALID_ARGUMENT;
 	if (!msg)
 		return UBUS_STATUS_INVALID_ARGUMENT;
+	/* trace, audit and complain keep the process attached and never
+	 * return to uloop, so an exec started later could not be served
+	 */
+	if (opts.seccomp_mode == SECCOMP_MODE_TRACE ||
+	    opts.seccomp_mode == SECCOMP_MODE_AUDIT ||
+	    opts.seccomp_mode == SECCOMP_MODE_COMPLAIN)
+		return UBUS_STATUS_NOT_SUPPORTED;
 	if (current_exec) {
 		ERROR("exec: another exec is already in progress\n");
 		return UBUS_STATUS_PERMISSION_DENIED;
@@ -5469,6 +5452,12 @@ container_handle_exec(struct ubus_context *ctx, struct ubus_object *obj,
 		for (i = 0; i < (int)ARRAY_SIZE(ns_names); i++) {
 			if (ns_fds[i] < 0)
 				continue;
+			/*
+			 * the cgroup namespace hides our own cgroup, which the
+			 * kernel needs to see to honour CLONE_INTO_CGROUP, and
+			 * the seccomp injection reads the host /proc, so the
+			 * grandchild joins both once it has been placed
+			 */
 			if (ns_flags[i] == CLONE_NEWCGROUP ||
 			    ns_flags[i] == CLONE_NEWNS)
 				continue;
@@ -5503,8 +5492,10 @@ container_handle_exec(struct ubus_context *ctx, struct ubus_object *obj,
 				     ns_flags[j] != CLONE_NEWNS) ||
 				    ns_fds[j] < 0)
 					continue;
-				if (setns(ns_fds[j], ns_flags[j]) < 0)
+				if (setns(ns_fds[j], ns_flags[j]) < 0) {
+					ERROR("exec: setns(%s): %m\n", ns_names[j]);
 					_exit(127);
+				}
 			}
 
 			if (terminal && console_sock_fd >= 0) {
@@ -5637,13 +5628,11 @@ container_handle_exec(struct ubus_context *ctx, struct ubus_object *obj,
 		close(pipe_fds[1]);
 
 		if (jail_ptrace_seccomp()) {
-			bool traced = false;
-			int hrc = container_exec_seccomp_handshake(grandchild, &traced);
+			int code = 0;
+			int hrc = container_exec_seccomp_handshake(grandchild, &code);
 
 			if (hrc < 0)
-				_exit(126);
-			if (traced)
-				_exit(hrc ? 126 : 0);
+				_exit(code);
 		}
 
 		if (waitpid(grandchild, &wstatus, 0) < 0) {
