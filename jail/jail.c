@@ -5230,22 +5230,31 @@ kill:
 
 static int container_exec_seccomp_handshake(pid_t pid, int *exit_code)
 {
-	int status;
+	int status, wstatus;
 
 	*exit_code = 126;
+	/* drop a status left over from an earlier injection */
+	(void)seccomp_exit_wstatus();
 	while (waitpid(pid, &status, 0) < 0)
 		if (errno != EINTR)
 			return -1;
 	if (!WIFSTOPPED(status)) {
-		/* the child already ran: a failed execvpe() or a setup error
-		 * exits 127 there, and that status has to survive
-		 */
-		*exit_code = WIFEXITED(status) ? WEXITSTATUS(status) :
-				      128 + WTERMSIG(status);
+		*exit_code = wait_status_decode(status);
 		return -1;
 	}
 
-	return seccomp_enforce_handshake(pid);
+	if (seccomp_enforce_handshake(pid)) {
+		/* the workload can end before main and be reaped inside the
+		 * injection (a missing library exits 127 there), so keep its
+		 * status instead of reporting 126
+		 */
+		wstatus = seccomp_exit_wstatus();
+		if (wstatus)
+			*exit_code = wait_status_decode(wstatus);
+		return -1;
+	}
+
+	return 0;
 }
 
 static int
@@ -5292,12 +5301,11 @@ container_handle_exec(struct ubus_context *ctx, struct ubus_object *obj,
 		return UBUS_STATUS_INVALID_ARGUMENT;
 	if (!msg)
 		return UBUS_STATUS_INVALID_ARGUMENT;
-	/* trace, audit and complain keep the process attached and never
-	 * return to uloop, so an exec started later could not be served
+	/* a traced container never returns to uloop once started, and the
+	 * exec path does not implement tracing
 	 */
-	if (opts.seccomp_mode == SECCOMP_MODE_TRACE ||
-	    opts.seccomp_mode == SECCOMP_MODE_AUDIT ||
-	    opts.seccomp_mode == SECCOMP_MODE_COMPLAIN)
+	if (opts.seccomp_mode != SECCOMP_MODE_ENFORCE &&
+	    jail_ptrace_seccomp())
 		return UBUS_STATUS_NOT_SUPPORTED;
 	if (current_exec) {
 		ERROR("exec: another exec is already in progress\n");
