@@ -49,7 +49,7 @@ static inline int seccomp_run_to_main_from_entry(pid_t pid) {
 	return -1;
 }
 static inline int seccomp_exit_wstatus(void) {
-	return 0;
+	return -1;
 }
 static inline int seccomp_read_syscall(pid_t pid, long *nr, long *args) {
 	return -1;
