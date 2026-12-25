@@ -5249,7 +5249,7 @@ static int container_exec_seccomp_handshake(pid_t pid, int *exit_code)
 		 * status instead of reporting 126
 		 */
 		wstatus = seccomp_exit_wstatus();
-		if (wstatus)
+		if (wstatus >= 0)
 			*exit_code = wait_status_decode(wstatus);
 		return -1;
 	}
