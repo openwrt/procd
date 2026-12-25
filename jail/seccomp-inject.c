@@ -1091,6 +1091,21 @@ restore:
 }
 #endif
 
+/*
+ * Raw wait status of a workload that exited before reaching a
+ * run-to-target breakpoint: run_to_addr() reaps it, so a caller that
+ * reports the child's exit code reads it from here. Reading clears it.
+ */
+static int inj_exit_wstatus;
+
+int seccomp_exit_wstatus(void)
+{
+	int wstatus = inj_exit_wstatus;
+
+	inj_exit_wstatus = 0;
+	return wstatus;
+}
+
 #if !defined(__arm__)
 static int run_to_addr(pid_t pid, unsigned long addr)
 {
@@ -1122,6 +1137,7 @@ static int run_to_addr(pid_t pid, unsigned long addr)
 		}
 		if (!WIFSTOPPED(status)) {
 			ERROR("seccomp-inject: workload exited before reaching target\n");
+			inj_exit_wstatus = status;
 			return -1;
 		}
 		if (WSTOPSIG(status) == SIGTRAP)
