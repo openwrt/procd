@@ -883,6 +883,15 @@ static const unsigned char *inj_bp_insn_at(pid_t pid, unsigned long addr,
 #endif
 #endif
 
+/*
+ * Raw wait status of a workload that exited before reaching a
+ * run-to-target breakpoint: run_to_addr() and seccomp_run_to_entry_arm()
+ * reap it, so a caller that reports the child's exit code reads it from
+ * here. -1 means nothing was recorded; no wait status can be -1.
+ * Reading clears it.
+ */
+static int inj_exit_wstatus = -1;
+
 #if defined(__arm__)
 
 static int arm_thumb_at(unsigned long entry)
@@ -998,6 +1007,7 @@ static int seccomp_run_to_entry_arm(pid_t pid)
 		}
 		if (!WIFSTOPPED(status)) {
 			ERROR("seccomp-inject: workload exited before entry\n");
+			inj_exit_wstatus = status;
 			return -1;
 		}
 		if (WSTOPSIG(status) == SIGTRAP)
@@ -1091,6 +1101,14 @@ restore:
 }
 #endif
 
+int seccomp_exit_wstatus(void)
+{
+	int wstatus = inj_exit_wstatus;
+
+	inj_exit_wstatus = -1;
+	return wstatus;
+}
+
 #if !defined(__arm__)
 static int run_to_addr(pid_t pid, unsigned long addr)
 {
@@ -1122,6 +1140,7 @@ static int run_to_addr(pid_t pid, unsigned long addr)
 		}
 		if (!WIFSTOPPED(status)) {
 			ERROR("seccomp-inject: workload exited before reaching target\n");
+			inj_exit_wstatus = status;
 			return -1;
 		}
 		if (WSTOPSIG(status) == SIGTRAP)
