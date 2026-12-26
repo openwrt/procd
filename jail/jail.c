@@ -977,6 +977,9 @@ static int prepare_jail_dev(void)
 	if (opts.resolvconf_link) {
 		snprintf(path, sizeof(path), "%s/resolv.conf.d", jail_dev);
 		mkdir(path, 0755);
+		/* /dev is read-only later: create the target for a file mount */
+		snprintf(path, sizeof(path), "%s/resolv.conf.d/resolv.conf", jail_dev);
+		close(creat(path, 0644));
 		snprintf(path, sizeof(path), "%s/resolv.conf", jail_dev);
 		if (symlink(opts.resolvconf_link, path))
 			WARNING("symlink() failed to create /dev/resolv.conf: %m\n");
@@ -7496,22 +7499,49 @@ static struct uloop_fd exec_ack_uloop = {
 	.cb = exec_ack_cb,
 };
 
+/*
+ * Follow the host's /etc/resolv.conf up to the first path which lies in
+ * HOST_RESOLV_CONF_DIR. That one is what the host uses, and the links behind
+ * it stay live in the jail. Returns NULL when the host uses another file.
+ */
 static char *resolv_conf_link_target(void)
 {
-	char *target, *link = NULL;
+	char path[PATH_MAX] = "/etc/resolv.conf", target[PATH_MAX];
+	struct stat shared, dir;
+	char *base, *link;
+	ssize_t len;
+	int i;
 
-	if (!access(HOST_RESOLV_CONF_DIR "/resolv.conf", F_OK))
-		return strdup(".." JAIL_RESOLV_CONF_DIR "/resolv.conf");
+	if (stat(HOST_RESOLV_CONF_DIR, &shared))
+		return NULL;
 
-	target = realpath("/etc/resolv.conf", NULL);
-	if (target && !strncmp(target, HOST_RESOLV_CONF_DIR "/",
-			       strlen(HOST_RESOLV_CONF_DIR "/")) &&
-	    asprintf(&link, ".." JAIL_RESOLV_CONF_DIR "%s",
-		     target + strlen(HOST_RESOLV_CONF_DIR)) < 0)
-		link = NULL;
+	for (i = 0; i < 40; i++) {
+		base = strrchr(path, '/');
+		*base = 0;
+		if (stat(base == path ? "/" : path, &dir))
+			return NULL;
 
-	free(target);
-	return link;
+		if (dir.st_dev == shared.st_dev && dir.st_ino == shared.st_ino) {
+			if (asprintf(&link, ".." JAIL_RESOLV_CONF_DIR "/%s", base + 1) < 0)
+				return NULL;
+
+			return link;
+		}
+
+		*base = '/';
+		len = readlink(path, target, sizeof(target) - 1);
+		if (len <= 0)
+			return NULL;
+
+		target[len] = 0;
+		base = *target == '/' ? path : base + 1;
+		if ((size_t)len >= sizeof(path) - (base - path))
+			return NULL;
+
+		strcpy(base, target);
+	}
+
+	return NULL;
 }
 
 static void resolv_conf_share(void)
@@ -7529,6 +7559,18 @@ static void resolv_conf_share(void)
 		if (!ret || ret == EEXIST)
 			return;
 	}
+
+	/*
+	 * The host uses another file. Bind it below /dev and point the jail's
+	 * /etc/resolv.conf there: mounting onto a link in an external root
+	 * would follow it out of that root.
+	 */
+	free(opts.resolvconf_link);
+	opts.resolvconf_link = strdup("../dev/resolv.conf.d/resolv.conf");
+	if (opts.resolvconf_link &&
+	    !add_mount("/etc/resolv.conf", JAIL_RESOLV_CONF_DIR "/resolv.conf",
+		       NULL, MS_BIND | MS_RDONLY, 0, NULL, 0))
+		return;
 
 	free(opts.resolvconf_link);
 	opts.resolvconf_link = NULL;
