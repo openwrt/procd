@@ -816,7 +816,6 @@ instance_rmdir_cgroup(const char *service, const char *instance)
 static void
 instance_remove_cgroup(const char *service, const char *instance)
 {
-	instance_kill_cgroup(service, instance);
 	instance_rmdir_cgroup(service, instance);
 }
 
@@ -1152,6 +1151,7 @@ instance_start(struct service_instance *in)
 		ULOG_WARN("pidfd_open() failed: %m\n");
 
 	in->has_cgroup = true;
+	in->exit_signalled = in->has_jail || in->bundle;
 	instance_writepid(in);
 	clock_gettime(CLOCK_MONOTONIC, &in->start);
 	uloop_process_add(&in->proc);
@@ -1289,7 +1289,7 @@ instance_timeout(struct uloop_timeout *t)
 	if (in->halt) {
 		LOG("Instance %s::%s pid %d not stopped on SIGTERM, sending SIGKILL instead\n",
 				in->srv->name, in->name, in->proc.pid);
-		if (in->has_cgroup)
+		if (in->has_cgroup && in->exit_signalled)
 			instance_kill_cgroup(in->srv->name, in->name);
 
 		instance_signal(in, SIGKILL);
@@ -1503,9 +1503,11 @@ static void
 instance_exit(struct uloop_process *p, int ret)
 {
 	struct service_instance *in;
+	bool was_jailed;
 	long runtime;
 
 	in = container_of(p, struct service_instance, proc);
+	was_jailed = in->exit_signalled;
 
 	instance_free_pidfd(in);
 	clock_gettime(CLOCK_MONOTONIC, &in->stop);
@@ -1534,7 +1536,8 @@ instance_exit(struct uloop_process *p, int ret)
 		return;
 	}
 
-	instance_kill_cgroup(in->srv->name, in->name);
+	if (was_jailed || !in->halt)
+		instance_kill_cgroup(in->srv->name, in->name);
 	instance_cgroup_wait(in);
 }
 
