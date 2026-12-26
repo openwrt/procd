@@ -814,12 +814,9 @@ instance_rmdir_cgroup(const char *service, const char *instance)
 }
 
 static void
-instance_remove_cgroup(struct service_instance *in)
+instance_remove_cgroup(const char *service, const char *instance)
 {
-	if (in->has_jail) {
-		instance_kill_cgroup(in->srv->name, in->name);
-	}
-	instance_rmdir_cgroup(in->srv->name, in->name);
+	instance_rmdir_cgroup(service, instance);
 }
 
 static void
@@ -1154,6 +1151,7 @@ instance_start(struct service_instance *in)
 		ULOG_WARN("pidfd_open() failed: %m\n");
 
 	in->has_cgroup = true;
+	in->exit_signalled = in->has_jail;
 	instance_writepid(in);
 	clock_gettime(CLOCK_MONOTONIC, &in->start);
 	uloop_process_add(&in->proc);
@@ -1291,7 +1289,7 @@ instance_timeout(struct uloop_timeout *t)
 	if (in->halt) {
 		LOG("Instance %s::%s pid %d not stopped on SIGTERM, sending SIGKILL instead\n",
 				in->srv->name, in->name, in->proc.pid);
-		if (in->has_cgroup)
+		if (in->has_cgroup && in->exit_signalled)
 			instance_kill_cgroup(in->srv->name, in->name);
 
 		instance_signal(in, SIGKILL);
@@ -1321,9 +1319,6 @@ instance_delete(struct service_instance *in)
 	struct service *s = in->srv;
 
 	avl_delete(&s->instances.avl, &in->node.avl);
-	if (in->has_cgroup) {
-		instance_remove_cgroup(in);
-	}
 	instance_free(in);
 	service_stopped(s);
 }
@@ -1508,9 +1503,11 @@ static void
 instance_exit(struct uloop_process *p, int ret)
 {
 	struct service_instance *in;
+	bool was_jailed;
 	long runtime;
 
 	in = container_of(p, struct service_instance, proc);
+	was_jailed = in->exit_signalled;
 
 	instance_free_pidfd(in);
 	clock_gettime(CLOCK_MONOTONIC, &in->stop);
@@ -1539,9 +1536,8 @@ instance_exit(struct uloop_process *p, int ret)
 		return;
 	}
 
-	if (in->has_jail) {
+	if (was_jailed || !in->halt)
 		instance_kill_cgroup(in->srv->name, in->name);
-	}
 	instance_cgroup_wait(in);
 }
 
@@ -2525,6 +2521,9 @@ instance_free(struct service_instance *in)
 	instance_cgroup_wait_stop(in);
 	trigger_del(in);
 	watch_del(in);
+	if (in->has_cgroup)
+		instance_remove_cgroup(in->srv->name, in->name);
+
 	instance_config_cleanup(in);
 	free(in->config);
 	free(in->data_blob);
