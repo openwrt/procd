@@ -1151,7 +1151,7 @@ instance_start(struct service_instance *in)
 		ULOG_WARN("pidfd_open() failed: %m\n");
 
 	in->has_cgroup = true;
-	in->exit_signalled = in->has_jail;
+	in->exit_signalled = in->has_jail || in->bundle;
 	instance_writepid(in);
 	clock_gettime(CLOCK_MONOTONIC, &in->start);
 	uloop_process_add(&in->proc);
