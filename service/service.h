@@ -44,6 +44,7 @@ struct service {
 	const char *name;
 	bool deleted;
 	bool autostart;
+	bool running_hook;
 	bool container;
 
 	struct blob_attr *trigger;
@@ -58,6 +59,7 @@ void service_validate_dump(struct blob_buf *b, struct service *s);
 void service_validate_dump_all(struct blob_buf *b, char *p, char *s);
 int service_start_early(char *name, char *cmdline, char *user, char *group);
 void service_stopped(struct service *s);
+void service_running(struct service *s);
 void service_validate_del(struct service *s);
 void service_event(const char *type, const char *service, const char *instance);
 void service_data_trigger(struct blobmsg_list *list);
