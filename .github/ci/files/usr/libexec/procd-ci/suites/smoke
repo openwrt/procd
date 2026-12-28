@@ -65,6 +65,27 @@ service_gone() {
 	! ubus call service list "{\"name\":\"$SVC\"}" | grep -q "\"$SVC\""
 }
 
+service_early_reload() {
+	local cg="/sys/fs/cgroup/services/$SVC/instance1"
+	local pid
+
+	# the frozen cgroup holds the instance before its exec
+	mkdir -p "$cg" && echo 1 > "$cg/cgroup.freeze" || return 1
+	"/etc/init.d/$SVC" start
+	sleep 1
+	pid="$(instance_pid)"
+	grep -qx "$pid" "$cg/cgroup.procs" && ! grep -q sleep "/proc/$pid/cmdline" || return 1
+
+	ubus call service signal "{\"name\":\"$SVC\"}" && sleep 1 && \
+		echo 0 > "$cg/cgroup.freeze" || return 1
+	sleep 1
+	[ "$(instance_pid)" = "$pid" ] && grep -q sleep "/proc/$pid/cmdline" || return 1
+
+	# from the exec on, it has the default action again
+	ubus call service signal "{\"name\":\"$SVC\"}" && sleep 1 && \
+		! pid_alive "$pid"
+}
+
 tap_check "pid 1 is procd" pid1_is_procd
 tap_check "boot reached init complete" init_completed
 tap_check "root is the squashfs overlay" root_is_overlay
@@ -75,4 +96,5 @@ tap_check "service starts" service_start
 tap_check "service respawns after SIGKILL" service_respawn
 tap_check "service stops" service_stop
 tap_check "stopped service is removed" service_gone
+tap_check "service survives a reload before its exec" service_early_reload
 tap_done
