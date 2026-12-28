@@ -130,6 +130,10 @@ void procd_signal(void)
 #endif
 }
 
+static void signal_ignore(int signal)
+{
+}
+
 void procd_signal_reset(void)
 {
 	struct sigaction s = { 0 };
@@ -139,6 +143,14 @@ void procd_signal_reset(void)
 
 	for (i = 1; i < _NSIG; i++)
 		sigaction(i, &s, NULL);
+
+	/*
+	 * A reload before the exec has nothing to reload yet, but would kill the
+	 * instance. Use a handler, as the exec would keep SIG_IGN.
+	 */
+	s.sa_handler = signal_ignore;
+	s.sa_flags = SA_RESTART;
+	sigaction(SIGHUP, &s, NULL);
 }
 
 void procd_signal_block(sigset_t *oldset)
