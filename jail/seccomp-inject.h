@@ -28,6 +28,7 @@ int seccomp_inject(pid_t pid, struct sock_fprog *prog);
 int seccomp_run_to_entry(pid_t pid);
 int seccomp_run_to_main(pid_t pid);
 int seccomp_run_to_main_from_entry(pid_t pid);
+int seccomp_exit_wstatus(void);
 int seccomp_read_syscall(pid_t pid, long *nr, long *args);
 int seccomp_marker_addrs(pid_t pid, unsigned long *at_entry, unsigned long *lsm, int *main_argidx);
 int seccomp_bp_arm(pid_t pid, unsigned long addr, struct seccomp_bp *bp);
@@ -45,6 +46,9 @@ static inline int seccomp_run_to_main(pid_t pid) {
 	return -1;
 }
 static inline int seccomp_run_to_main_from_entry(pid_t pid) {
+	return -1;
+}
+static inline int seccomp_exit_wstatus(void) {
 	return -1;
 }
 static inline int seccomp_read_syscall(pid_t pid, long *nr, long *args) {

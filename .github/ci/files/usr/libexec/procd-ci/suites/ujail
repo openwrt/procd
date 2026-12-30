@@ -44,8 +44,49 @@ trace_reaches_main() {
 	jsonfilter -a -e '@[@.phase="app"].syscall' < "$TRACE" | grep -qx exit_group
 }
 
+exec_case() {
+	local name=$1 nnp=$2
+	local bundle=/tmp/procd-ci-exec-$name
+	local pid st= i=0
+
+	rm -rf "$bundle"
+	mkdir -p "$bundle/rootfs/bin" "$bundle/rootfs/lib" "$bundle/rootfs/proc"
+	cat > "$bundle/config.json" <<EOF
+{"ociVersion":"1.3.0","process":{"args":["/bin/busybox","sleep","30"],"noNewPrivileges":$nnp},"root":{"path":"rootfs","readonly":true},"mounts":[{"destination":"/bin","type":"bind","source":"/bin","options":["rbind","ro"]},{"destination":"/lib","type":"bind","source":"/lib","options":["rbind","ro"]},{"destination":"/proc","type":"proc","source":"proc"}],"linux":{"namespaces":[{"type":"mount"},{"type":"pid"}],"seccomp":{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["uname"],"action":"SCMP_ACT_KILL_PROCESS"}]}}}
+EOF
+	ujail -n "$name" -i -J "$bundle" >/dev/null 2>&1 &
+	pid=$!
+	while [ "$i" -lt 10 ]; do
+		[ "$(ubus call container.$name state 2>/dev/null | jsonfilter -e '@.status')" = running ] && break
+		sleep 1
+		i=$((i + 1))
+	done
+	[ "$i" -lt 10 ] && st="$(ubus call container.$name exec '{"args":["/bin/busybox","uname"]}' | jsonfilter -e '@.status')"
+	ubus call container.$name kill '{"signal":9}' >/dev/null 2>&1
+	i=0
+	while [ "$i" -lt 10 ]; do
+		[ "$(ubus call container.$name state 2>/dev/null | jsonfilter -e '@.status')" = stopped ] && break
+		sleep 1
+		i=$((i + 1))
+	done
+	ubus call container.$name delete >/dev/null 2>&1 || kill -9 "$pid" 2>/dev/null
+	wait "$pid" 2>/dev/null
+	rm -rf "$bundle"
+	[ "$st" = "$((128 + $(kill -l SYS)))" ]
+}
+
+exec_seccomp() {
+	exec_case procd-ci-exec true
+}
+
+exec_seccomp_inproc() {
+	exec_case procd-ci-exec-inproc false
+}
+
 tap_check "jail gets its own hostname" jail_hostname
 tap_check "seccomp profile admits the loader and listed syscalls" seccomp_allows
 tap_check "seccomp profile kills an unlisted syscall" seccomp_kills
 tap_check "seccomp trace follows the workload into main" trace_reaches_main
+tap_check "container exec enforces container seccomp profile" exec_seccomp
+tap_check "container exec enforces profile without noNewPrivileges" exec_seccomp_inproc
 tap_done
