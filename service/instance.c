@@ -37,7 +37,6 @@
 
 #include "../procd.h"
 #include "../uptime.h"
-#include "../rcS.h"
 #include "../utils/cgroup.h"
 
 #include "service.h"
@@ -1386,7 +1385,7 @@ instance_timeout(struct uloop_timeout *t)
 		}
 
 		instance_start(in);
-		rc(in->srv->name, "running");
+		service_running(in->srv);
 	}
 }
 
@@ -1512,7 +1511,7 @@ instance_exit_done(struct service_instance *in)
 
 	if (restart) {
 		instance_start(in);
-		rc(in->srv->name, "running");
+		service_running(in->srv);
 	}
 }
 

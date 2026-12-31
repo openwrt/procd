@@ -164,6 +164,7 @@ enum {
 	SERVICE_SET_AUTOSTART,
 	SERVICE_SET_DATA,
 	SERVICE_SET_ONCE,
+	SERVICE_SET_RUNNING_HOOK,
 	__SERVICE_SET_MAX
 };
 
@@ -176,6 +177,7 @@ static const struct blobmsg_policy service_set_attrs[__SERVICE_SET_MAX] = {
 	[SERVICE_SET_AUTOSTART] = { "autostart", BLOBMSG_TYPE_BOOL },
 	[SERVICE_SET_DATA] = { "data", BLOBMSG_TYPE_TABLE },
 	[SERVICE_SET_ONCE] = { "once", BLOBMSG_TYPE_BOOL },
+	[SERVICE_SET_RUNNING_HOOK] = { "running_hook", BLOBMSG_TYPE_BOOL },
 };
 
 static int
@@ -199,6 +201,13 @@ service_update_data(struct service *s, struct blob_attr *data)
 	return 0;
 }
 
+/* Lets the init script know, unless it has said that it does not care */
+void service_running(struct service *s)
+{
+	if (s->running_hook)
+		rc(s->name, "running");
+}
+
 static int
 service_update(struct service *s, struct blob_attr **tb, bool add, bool init,
 	       int *stdio_fds, int *notify_fd)
@@ -210,6 +219,11 @@ service_update(struct service *s, struct blob_attr **tb, bool add, bool init,
 		s->autostart = blobmsg_get_bool(tb[SERVICE_SET_AUTOSTART]);
 	else if (init)
 		s->autostart = true;
+
+	if (tb[SERVICE_SET_RUNNING_HOOK])
+		s->running_hook = blobmsg_get_bool(tb[SERVICE_SET_RUNNING_HOOK]);
+	else if (init || tb[SERVICE_SET_INSTANCES])
+		s->running_hook = true;
 
 	if (tb[SERVICE_SET_TRIGGER]) {
 		free(s->trigger);
@@ -244,7 +258,7 @@ service_update(struct service *s, struct blob_attr **tb, bool add, bool init,
 	s->deleted = false;
 
 	if (init || tb[SERVICE_SET_INSTANCES])
-		rc(s->name, "running");
+		service_running(s);
 
 	return 0;
 }
