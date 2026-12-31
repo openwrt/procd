@@ -47,6 +47,7 @@ static inline void hotplug_ubus_event(struct blob_attr *data)
 
 void procd_state_next(void);
 void procd_state_ubus_connect(void);
+bool procd_state_running(void);
 void procd_shutdown(int event);
 void procd_early(void);
 void procd_preinit(void);

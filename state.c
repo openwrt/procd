@@ -215,6 +215,11 @@ void procd_state_next(void)
 	state_enter();
 }
 
+bool procd_state_running(void)
+{
+	return state == STATE_RUNNING;
+}
+
 void procd_state_ubus_connect(void)
 {
 	if (state == STATE_UBUS)
