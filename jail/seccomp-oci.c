@@ -518,6 +518,19 @@ struct sock_fprog *seccomp_deny_delta(const char * const *names,
 		deny[ndeny++] = sc;
 	}
 
+	/* Phase-1 extra_allow unconditionally permits seccomp(2) for staged
+	 * injection; revoke it in the final main() delta unless the app profile
+	 * allows it. */
+	if (names == seccomp_init_base &&
+	    ndeny < (int)(sizeof(deny) / sizeof(deny[0]))) {
+		sc = find_syscall("seccomp");
+		if (sc != -1) {
+			budget = 4096;
+			if (!app || !seccomp_nr_allows(app, sc, 0, false, 0, &budget, false))
+				deny[ndeny++] = sc;
+		}
+	}
+
 	if (!ndeny)
 		return NULL;
 
@@ -527,7 +540,7 @@ struct sock_fprog *seccomp_deny_delta(const char * const *names,
 		return NULL;
 
 	filter[idx++] = (struct sock_filter)BPF_STMT(BPF_LD + BPF_W + BPF_ABS, arch_nr);
-	filter[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, ARCH_NR, 0, ndeny + 1);
+	filter[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, ARCH_NR, 0, ndeny + 2);
 	filter[idx++] = (struct sock_filter)BPF_STMT(BPF_LD + BPF_W + BPF_ABS, syscall_nr);
 	for (i = 0; i < ndeny; i++)
 		filter[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, deny[i], ndeny - i, 0);
