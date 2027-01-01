@@ -33,7 +33,7 @@
 #include <libubox/list.h>
 #include <libubox/utils.h>
 
-#include <udebug.h>
+#include <libubox/udebug.h>
 
 #include "log.h"
 #include "seccomp-inject.h"
