@@ -103,7 +103,7 @@ and anything after boot is event driven through triggers.
   as procd service instances, so `apk` packages can ship containers that
   start at boot, respawn, get data volumes and log to syslog like any
   other service.
-- **Small.** procd links against libubox, ubus, json-c and udebug only.
+- **Small.** procd links against libubox, ubus and json-c only.
   `ujail` adds libuci and `init` adds libselinux when built with
   `SELINUX`.
 
