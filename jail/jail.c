@@ -4177,15 +4177,26 @@ static int parseOCI(const char *jsonfile)
 				if (res)
 					goto errout;
 			} else if (!strcmp(name, "org.openwrt.ujail.landlock.rw")) {
-				res = landlock_config_add_paths(&opts.landlock, val,
+				uint64_t rw_access =
 					LANDLOCK_ACCESS_FS_READ_FILE |
 					LANDLOCK_ACCESS_FS_READ_DIR |
 					LANDLOCK_ACCESS_FS_WRITE_FILE |
 					LANDLOCK_ACCESS_FS_TRUNCATE |
 					LANDLOCK_ACCESS_FS_MAKE_REG |
 					LANDLOCK_ACCESS_FS_MAKE_DIR |
+					LANDLOCK_ACCESS_FS_MAKE_SOCK |
+					LANDLOCK_ACCESS_FS_MAKE_FIFO |
+					LANDLOCK_ACCESS_FS_MAKE_SYM |
 					LANDLOCK_ACCESS_FS_REMOVE_FILE |
-					LANDLOCK_ACCESS_FS_REMOVE_DIR);
+					LANDLOCK_ACCESS_FS_REMOVE_DIR;
+#ifdef LANDLOCK_ACCESS_FS_REFER
+				rw_access |= LANDLOCK_ACCESS_FS_REFER;
+#endif
+#ifdef LANDLOCK_ACCESS_FS_IOCTL_DEV
+				rw_access |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
+#endif
+				res = landlock_config_add_paths(&opts.landlock, val,
+					rw_access);
 				if (res)
 					goto errout;
 			} else if (!strcmp(name, "org.openwrt.procd.ubus")) {

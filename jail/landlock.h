@@ -14,7 +14,6 @@
 #ifndef _JAIL_LANDLOCK_H
 #define _JAIL_LANDLOCK_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -28,7 +27,6 @@ struct landlock_config {
 	size_t n;
 };
 
-bool landlock_available(void);
 int landlock_config_add(struct landlock_config *cfg, const char *path, uint64_t access);
 int landlock_config_add_paths(struct landlock_config *cfg, const char *paths, uint64_t access);
 int landlock_apply(const struct landlock_config *cfg);
