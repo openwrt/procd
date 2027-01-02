@@ -39,6 +39,93 @@ static struct blob_buf b;
 static struct ubus_context *ctx;
 static struct ubus_object main_object;
 
+static pid_t
+service_ppid(pid_t pid)
+{
+	char path[64], buf[512], *p;
+	FILE *f;
+	int ppid = 0;
+
+	snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+	f = fopen(path, "r");
+	if (!f)
+		return 0;
+	if (fgets(buf, sizeof(buf), f) && (p = strrchr(buf, ')')))
+		sscanf(p + 2, "%*c %d", &ppid);
+	fclose(f);
+	return ppid;
+}
+
+static bool
+service_pid_in_cgroup(pid_t pid, const char *rel)
+{
+	char path[64], buf[1024], *p;
+	FILE *f;
+	size_t len = strlen(rel);
+
+	if (!len)
+		return false;
+
+	snprintf(path, sizeof(path), "/proc/%d/cgroup", pid);
+	f = fopen(path, "r");
+	if (!f)
+		return false;
+
+	while (fgets(buf, sizeof(buf), f)) {
+		if (strncmp(buf, "0::", 3))
+			continue;
+		p = buf + 3;
+		p[strcspn(p, "\r\n")] = '\0';
+		if (!strncmp(p, rel, len) && (!p[len] || p[len] == '/')) {
+			fclose(f);
+			return true;
+		}
+	}
+
+	fclose(f);
+	return false;
+}
+
+static void
+service_leave_pid(pid_t pid)
+{
+	char buf[16];
+	int fd = open("/sys/fs/cgroup/cgroup.procs", O_WRONLY | O_CLOEXEC);
+	int len;
+
+	if (fd < 0)
+		return;
+	len = snprintf(buf, sizeof(buf), "%d\n", pid);
+	if (len > 0 && write(fd, buf, len) != len)
+		ULOG_WARN("failed moving pid %d to root cgroup: %m\n", pid);
+	close(fd);
+}
+
+static void
+service_leave_callers(struct service *s, pid_t caller_pid)
+{
+	struct service_instance *in;
+	char rel[512];
+
+	if (caller_pid <= 1)
+		return;
+
+	vlist_for_each_element(&s->instances, in, node) {
+		pid_t pid = caller_pid;
+
+		if (!in->has_cgroup)
+			continue;
+
+		if (snprintf(rel, sizeof(rel), "/services/%s/%s", s->name, in->name) >= (int)sizeof(rel))
+			continue;
+
+		while (pid > 1 && pid != in->proc.pid && service_pid_in_cgroup(pid, rel)) {
+			service_leave_pid(pid);
+			pid = service_ppid(pid);
+		}
+	}
+}
+
 static struct avl_node *
 container_seen_find(const char *name)
 {
@@ -553,6 +640,7 @@ service_handle_set(struct ubus_context *ctx, struct ubus_object *obj,
 
 	if (s) {
 		P_DEBUG(2, "Update service %s\n", name);
+		service_leave_callers(s, req ? req->caller_pid : 0);
 		ret = service_update(s, tb, add, false, stdio_fds, &notify_fd);
 		goto done;
 	}
@@ -680,6 +768,7 @@ service_handle_delete(struct ubus_context *ctx, struct ubus_object *obj,
 	if (!s)
 		return UBUS_STATUS_NOT_FOUND;
 
+	service_leave_callers(s, req ? req->caller_pid : 0);
 	if (container)
 		container_seen_del(blobmsg_data(cur));
 
@@ -745,6 +834,7 @@ service_handle_signal(struct ubus_context *ctx, struct ubus_object *obj,
 	if (!s)
 		return UBUS_STATUS_NOT_FOUND;
 
+	service_leave_callers(s, req ? req->caller_pid : 0);
 	cur = tb[SERVICE_SIGNAL_ATTR_INSTANCE];
 	if (!cur) {
 		vlist_for_each_element(&s->instances, in, node)
@@ -789,6 +879,7 @@ service_handle_state(struct ubus_context *ctx, struct ubus_object *obj,
 	if (!s)
 		return UBUS_STATUS_NOT_FOUND;
 
+	service_leave_callers(s, req ? req->caller_pid : 0);
 	spawn = !!blobmsg_get_u8(tb[SERVICE_STATE_ATTR_SPAWN]);
 	vlist_for_each_element(&s->instances, in, node) {
 		if (!!in->proc.pending == !!spawn)
@@ -853,6 +944,7 @@ service_handle_update(struct ubus_context *ctx, struct ubus_object *obj,
 	if (!s)
 		return UBUS_STATUS_NOT_FOUND;
 
+	service_leave_callers(s, req ? req->caller_pid : 0);
 	if (!strcmp(method, "update_start"))
 		vlist_update(&s->instances);
 	else
